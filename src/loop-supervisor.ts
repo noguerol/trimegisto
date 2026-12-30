@@ -42,7 +42,7 @@ export interface LoopAlert {
 
 export const DEFAULT_LOOP_CONFIG: LoopSupervisorConfig = {
   enabled: true,
-  maxSpawnDepth: 5,
+  maxSpawnDepth: 1,
   turnLimitEnabled: false,
   maxAgentTurns: 50,
   turnLimitGrace: 15,
@@ -129,12 +129,12 @@ export class LoopSupervisor {
           type: "spawn_depth",
           tier,
           agentId: parentId,
-          message: `Spawn depth ${parent.depth} exceeds max ${this.config.maxSpawnDepth}`,
+          message: `Nested spawning disabled (max spawn depth ${this.config.maxSpawnDepth}): execute the task directly`,
           timestamp: Date.now(),
         });
         return {
           allowed: false,
-          reason: `Max spawn depth (${this.config.maxSpawnDepth}) exceeded`,
+          reason: `Nested spawning disabled (max spawn depth ${this.config.maxSpawnDepth}): execute the task directly`,
         };
       }
     }

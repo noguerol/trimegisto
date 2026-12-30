@@ -50,6 +50,7 @@ export interface SpeedSnapshot {
 
 interface TargetState {
   reqStartAt: number;
+  lastActivityAt: number;
   firstTokenAt: number;
   lastTokenAt: number;
   deltaChars: number;
@@ -99,6 +100,7 @@ function ema(prev: number, sample: number): number {
 function newState(): TargetState {
   return {
     reqStartAt: 0,
+    lastActivityAt: 0,
     firstTokenAt: 0,
     lastTokenAt: 0,
     deltaChars: 0,
@@ -123,6 +125,7 @@ export class SpeedTracker {
     const prev = this.states.get(id);
     const s = newState();
     s.reqStartAt = Date.now();
+    s.lastActivityAt = s.reqStartAt;
     s.streaming = true;
     // Carry the learned ratio across requests; it is a property of the model.
     s.tokPerChar = prev?.tokPerChar ?? DEFAULT_TOK_PER_CHAR;
@@ -139,11 +142,13 @@ export class SpeedTracker {
     if (!s) {
       s = newState();
       s.reqStartAt = Date.now();
+      s.lastActivityAt = s.reqStartAt;
       this.states.set(id, s);
     }
     s.streaming = true;
     s.closed = false;
     const now = Date.now();
+    s.lastActivityAt = now;
     if (!s.firstTokenAt) s.firstTokenAt = now;
     s.lastTokenAt = now;
     s.deltaChars += chars;
@@ -167,6 +172,7 @@ export class SpeedTracker {
     if (!s) return;
     const now = Date.now();
     s.streaming = false;
+    s.lastActivityAt = now;
 
     s.promptTokens = (usage.input || 0) + (usage.cacheWrite || 0);
     s.cachedTokens = usage.cacheRead || 0;
@@ -200,6 +206,7 @@ export class SpeedTracker {
     if (!s) return;
     s.streaming = false;
     s.closed = true;
+    s.lastActivityAt = Date.now();
   }
 
   /** Drop the target entirely. */
@@ -232,7 +239,7 @@ export class SpeedTracker {
     for (const s of this.states.values()) {
       if (s.closed) continue;
       if (s.streaming && now - s.lastTokenAt < IDLE_AFTER_MS) return true;
-      if (s.reqStartAt && !s.firstTokenAt && now - s.reqStartAt < IDLE_AFTER_MS * 30) return true;
+      if (s.streaming && s.reqStartAt && !s.firstTokenAt && now - s.reqStartAt < IDLE_AFTER_MS * 30) return true;
     }
     return false;
   }
@@ -242,7 +249,7 @@ export class SpeedTracker {
     const cutoff = Date.now() - PRUNE_AFTER_MS;
     for (const [id, s] of this.states) {
       if (id === MAIN_TARGET) continue;
-      const active = Math.max(s.lastTokenAt, s.reqStartAt);
+      const active = Math.max(s.lastTokenAt, s.reqStartAt, s.lastActivityAt);
       if (active < cutoff) this.states.delete(id);
     }
   }
@@ -252,8 +259,10 @@ export class SpeedTracker {
     let phase: SpeedPhase = "idle";
     let prefillElapsedMs = 0;
 
-    if (!s.closed && s.reqStartAt && !s.firstTokenAt) {
-      // Request open with no token yet: the model is processing the prompt.
+    if (!s.closed && s.streaming && s.reqStartAt && !s.firstTokenAt) {
+      // Request OPEN with no token yet: the model is processing the prompt.
+      // endRequest clears `streaming`, so a completed request can never stay
+      // stuck showing "prefill" forever (the old bug).
       const elapsed = now - s.reqStartAt;
       if (elapsed >= MIN_TTFT_MS) {
         phase = "prefill";
@@ -264,9 +273,9 @@ export class SpeedTracker {
       phase = "decode";
     }
 
-    // Live decode estimate: whole-request average, stable against burst jitter.
-    // Provider-reported tokens win over the character calibration when present.
-    let decodeTokPerSec = s.genTokPerSec;
+    // Live decode estimate only while actually decoding; idle/done targets
+    // expose 0 live rate (their last measured genTokPerSec stays available).
+    let decodeTokPerSec = 0;
     if (phase === "decode") {
       const elapsedSec = (now - s.firstTokenAt) / 1000;
       const tokens = s.usageOutput > 0 ? s.usageOutput : s.deltaChars * s.tokPerChar;
@@ -287,7 +296,7 @@ export class SpeedTracker {
       cachedTokens: s.cachedTokens,
       outputTokens: s.outputTokens,
       tokPerChar: s.tokPerChar,
-      activeAt: Math.max(s.lastTokenAt, s.reqStartAt),
+      activeAt: Math.max(s.lastTokenAt, s.reqStartAt, s.lastActivityAt),
     };
   }
 }

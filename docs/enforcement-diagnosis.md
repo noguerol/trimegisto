@@ -84,7 +84,7 @@ subtracts the main session, so with `active.maxParallel = 1` the pool is **0** (
 ## 4. How to test (exact commands)
 
 ```bash
-cd /home/j/repos/trimegisto
+cd <repo>
 node --experimental-strip-types test/test-delegation.ts        # contract wording + detector
 node --experimental-strip-types test/test-spawn-gate.ts        # @t0 refusal when t0=1
 node --experimental-strip-types test/test-spawn-capacity.ts    # effectiveSpawnCapacity edges

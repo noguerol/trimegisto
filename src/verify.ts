@@ -21,8 +21,9 @@
  * `ran: false` result, never an exception that could take the host down.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
+import * as path from "node:path";
 
 /** Git for Windows' default install location, honouring a relocated ProgramFiles. */
 function defaultGitBash(env: NodeJS.ProcessEnv): string {
@@ -122,6 +123,36 @@ export function normalizeVerify(raw: unknown): VerifySpec | undefined {
     const candidate = (raw as Record<string, unknown>).command;
     if (typeof candidate === "string" && candidate.trim()) return { command: candidate.trim() };
   }
+  return undefined;
+}
+
+/**
+ * Infer a sensible project verification command when the coordinator omitted
+ * `verify`. Never guesses a destructive command: only well-known local
+ * validators. Returns undefined when nothing safe can be inferred.
+ */
+export function inferVerifyCommand(task: string, cwd: string): string | undefined {
+  const text = String(task ?? "");
+  const base = cwd && typeof cwd === "string" ? cwd : process.cwd();
+  try {
+    // Projects with scripts/build.py --test TST-XXX
+    const tst = text.match(/\bTST[-_ ]?(\d{1,4})\b/i);
+    if (tst) {
+      const id = `TST-${String(Number(tst[1])).padStart(3, "0")}`;
+      const script = path.join(base, "scripts", "build.py");
+      if (existsSync(script)) return `python3 scripts/build.py --test ${id}`;
+    }
+    // Node projects with an explicit test script and no project validator.
+    const pkgPath = path.join(base, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf-8"));
+        if (pkg?.scripts?.test && !/no test specified/i.test(String(pkg.scripts.test))) {
+          if (/\b(npm|package|test|tests|jest|vitest|mocha|node --test)\b/i.test(text)) return "npm test --silent";
+        }
+      } catch { /* ignore malformed package.json */ }
+    }
+  } catch { /* never let inference break a launch */ }
   return undefined;
 }
 

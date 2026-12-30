@@ -130,7 +130,7 @@ export function formatSystemPolicyContent(opts: {
   const compact = opts.compact === true;
   return [
     "<trimegisto-policy>",
-    "Injected by the Trimegisto extension. It gives this session a `trimegisto` tool that runs parallel sub-agents on other models. This block is stable reference; live agent status, if any, arrives separately in the user channel.",
+    "Injected by the Trimegisto extension for its `trimegisto` tool (parallel sub-agents). Stable reference; live status arrives separately in the user channel.",
     "",
     opts.proactivePolicy,
     "",

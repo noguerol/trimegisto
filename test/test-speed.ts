@@ -28,8 +28,9 @@ async function stream(t: SpeedTracker, id: string, chunks: number, gapMs: number
   check("live decode > 0 during stream", (mid?.decodeTokPerSec || 0) > 0, `${mid?.decodeTokPerSec?.toFixed(1)} tok/s`);
   t.endRequest("t0a", { input: 300, cacheRead: 0, cacheWrite: 0, output: 42 });
   const after = t.snapshot("t0a");
-  check("authoritative decode after usage", Math.abs((after?.genTokPerSec || 0) - (after?.decodeTokPerSec || 0)) < 1e-9,
-    `${after?.genTokPerSec?.toFixed(1)} tok/s`);
+  check("request ended -> phase idle (no stale decode)", after?.phase === "idle", `phase=${after?.phase}`);
+  check("live decode rate is 0 after endRequest", (after?.decodeTokPerSec || 0) === 0, `${after?.decodeTokPerSec}`);
+  check("authoritative genTokPerSec retained for history", (after?.genTokPerSec || 0) > 0, `${after?.genTokPerSec?.toFixed(1)} tok/s`);
   check("short prompt: TTFT recorded, no fake throughput", (after?.ttftMs || 0) > 0 && (after?.prefillTokPerSec || 0) === 0,
     `ttft=${after?.ttftMs}ms, ${after?.prefillTokPerSec} tok/s`);
 }
@@ -59,6 +60,20 @@ async function stream(t: SpeedTracker, id: string, chunks: number, gapMs: number
   check("small prompt does not dilute the sample",
     Math.abs((small?.prefillTokPerSec || 0) - (post?.prefillTokPerSec || 0)) < 1e-9,
     `${post?.prefillTokPerSec?.toFixed(0)} → ${small?.prefillTokPerSec?.toFixed(0)}`);
+}
+
+// ── Test 2b: a request that ends with NO streamed delta must not stay in prefill ──
+{
+  const t = new SpeedTracker();
+  t.startRequest("t2z");
+  await sleep(150);
+  check("prefill while request is open", t.snapshot("t2z")?.phase === "prefill");
+  // Provider returned without deltas (non-streaming/tool-only response)
+  t.endRequest("t2z", { input: 12000, cacheRead: 0, cacheWrite: 0, output: 0 });
+  const after = t.snapshot("t2z");
+  check("endRequest clears prefill phase (no ghost prefill metric)", after?.phase === "idle", `phase=${after?.phase}`);
+  check("no live decode after empty endRequest", (after?.decodeTokPerSec || 0) === 0);
+  check("no live activity for idle target", !t.hasLiveActivity());
 }
 
 // ── Test 3: cached prompt is not reported as prefill throughput ──────────

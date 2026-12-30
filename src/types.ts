@@ -64,6 +64,10 @@ export interface AgentInstance {
   stopReason?: string;
   /** Tags for tracking spawn source */
   parentId?: string;
+  /** Working directory the agent was launched in (workspace coordination). */
+  cwd?: string;
+  /** Workspace registry task id (shared cross-session coordination). */
+  workspaceTaskId?: string;
   /** Resolve function for when this agent finishes */
   resolve?: (value: AgentResult) => void;
   /** Per-line output log for streaming display */
@@ -209,7 +213,7 @@ export interface ReaperConfig {
 /** Default reaper settings (seconds). */
 export const REAPER_DEFAULTS: ReaperConfig = {
   enabled: true,
-  terminalIdleSeconds: 300,
+  terminalIdleSeconds: 30,
 } as const;
 
 export interface TrimegistoConfig {

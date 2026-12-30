@@ -16,6 +16,7 @@ import {
   pruneContextMessages,
   messageText,
   MAX_PROGRESS_MESSAGES,
+  MAX_RESULT_MESSAGES,
   type PrunableMessage,
 } from "../src/context-prune.ts";
 
@@ -69,6 +70,14 @@ console.log("Test 3 (progress cap keeps the NEWEST N, in order):");
   check("NaN cap falls back to default", bad.length === MAX_PROGRESS_MESSAGES, bad.length);
   const neg = pruneContextMessages(input, -5);
   check("negative cap clamps to 0", neg.length === 0, neg.length);
+}
+
+console.log("Test 3b (reconciliations are capped to the newest N):");
+{
+  const results: PrunableMessage[] = Array.from({ length: 10 }, (_, i) => ({ role: "custom", customType: "trimegisto-results", content: `result ${i}` }));
+  const out = pruneContextMessages(results);
+  check(`keeps exactly ${MAX_RESULT_MESSAGES} results`, out.length === MAX_RESULT_MESSAGES, out.length);
+  check("kept ones are the newest results", (out[0]!.content as string) === "result 6" && (out[3]!.content as string) === "result 9", out.map(m => m.content));
 }
 
 console.log("Test 4 (orchestration directive collapses to the newest copy):");

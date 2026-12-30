@@ -13,6 +13,7 @@
 import {
   getDefaultConfig,
   migrateSavedCompaction,
+  migrateLegacyDefaults,
   OLD_DEFAULT_COMPACTION,
   SCHEMA_VERSION,
   effectiveCompactionThreshold,
@@ -62,6 +63,19 @@ console.log("Test 2 (migrateSavedCompaction):");
   check("empty saved -> {}", Object.keys(migrateSavedCompaction(undefined, 2)).length === 0);
   check("string value ignored", Object.keys(migrateSavedCompaction({ t1: { compactionThreshold: "65" as any } } as any, 2)).length === 0);
   check("old defaults documented", OLD_DEFAULT_COMPACTION.t1 === 65 && OLD_DEFAULT_COMPACTION.t2 === 75);
+}
+
+console.log("Test 2b (migrateLegacyDefaults):");
+{
+  const old = { loopSupervisor: { maxSpawnDepth: 5 }, reaper: { terminalIdleSeconds: 300 } };
+  const m = migrateLegacyDefaults(old as any, 3);
+  check("legacy maxSpawnDepth 5 -> 1", m.loopMaxSpawnDepth === 1, m);
+  check("legacy reaper 300 -> 30", m.reaperTerminalIdleSeconds === 30, m);
+  const custom = { loopSupervisor: { maxSpawnDepth: 7 }, reaper: { terminalIdleSeconds: 120 } };
+  const cm = migrateLegacyDefaults(custom as any, 3);
+  check("explicit non-defaults preserved", cm.loopMaxSpawnDepth === undefined && cm.reaperTerminalIdleSeconds === undefined, cm);
+  const current = migrateLegacyDefaults(old as any, SCHEMA_VERSION);
+  check("current schema -> no migration", Object.keys(current).length === 0, current);
 }
 
 // ── Config UI harness ────────────────────────────────────
@@ -284,7 +298,7 @@ console.log("Test 11 (migration extra edges):");
   check("100 (non-default) not migrated", migrateSavedCompaction({ t1: { compactionThreshold: 100 } } as any, 2).t1 === undefined);
   check("0 already off not re-reported", migrateSavedCompaction({ t1: { compactionThreshold: 0 } } as any, 2).t1 === undefined);
   check("negative not migrated", migrateSavedCompaction({ t1: { compactionThreshold: -3 } } as any, 2).t1 === undefined);
-  check("schema 3 never migrates old default", migrateSavedCompaction({ t1: { compactionThreshold: 65 } } as any, 3).t1 === undefined);
+  check("schema 3 never migrates old default", migrateSavedCompaction({ t1: { compactionThreshold: 65 } } as any, SCHEMA_VERSION).t1 === undefined);
   const a = migrateSavedCompaction({ t1: { compactionThreshold: 65 } } as any, 2);
   const b = migrateSavedCompaction({ t1: { compactionThreshold: 65 } } as any, 2);
   check("idempotent", JSON.stringify(a) === JSON.stringify(b), [a, b]);
@@ -417,7 +431,7 @@ console.log("Test 18 (full dashboard shows the agent model):");
   check("long model label is capped with an ellipsis", longLine.includes("…") && !longLine.includes("should-be-capped"), longLine);
   const gguf = renderDashboard(makeAgent({ model: "/srv/models/Example-27B-ROCmFP4-FAST.gguf" }));
   const ggufLine = gguf.split("\n").find(l => l.includes("t2a")) || "";
-  check("gguf weight path is humanized and compact", ggufLine.includes("Example 27B ROCmFP4 FAST") && !ggufLine.includes(".gguf") && !ggufLine.includes("/mnt/"), ggufLine);
+  check("gguf weight path is humanized and compact", ggufLine.includes("Example 27B ROCmFP4 FAST") && !ggufLine.includes(".gguf") && !ggufLine.includes("/data/"), ggufLine);
   const doneAgent = renderDashboard(makeAgent({ status: "done", finishedAt: Date.now(), model: "moonshot/kimi-k3" }));
   check("done agents also show the model", doneAgent.includes("Kimi K3"), doneAgent.split("\n").find(l => l.includes("t2a")));
 }
@@ -540,7 +554,7 @@ console.log("buildTierConfig: user tools win, ESSENTIAL_TOOLS are unioned (no du
   process.env.PI_CODING_AGENT_DIR = tmpAgentDir;
   try {
     const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), "tmg-cwd-"));
-    const ESSENTIAL = ["trimegisto_spawn", "file_read_track", "trimegisto_note", "file_lock", "file_unlock", "plan_manager"];
+    const ESSENTIAL = ["file_read_track", "trimegisto_note", "trimegisto_claim", "file_lock", "file_unlock", "plan_manager"];
 
     const cfg = buildTierConfig("t2", tmpCwd, { tools: ["read", "custom_tool"] });
     check("saved user tools are kept", cfg.tools.includes("read") && cfg.tools.includes("custom_tool"), cfg.tools);

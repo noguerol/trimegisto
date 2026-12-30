@@ -22,14 +22,19 @@
 
 /** Default number of progress messages kept in the model's context. */
 export const MAX_PROGRESS_MESSAGES = 8;
+/** Reconciliations kept (newest N); older ones are superseded state. */
+export const MAX_RESULT_MESSAGES = 4;
 
 /** Custom types whose history is superseded by the newest copy. */
 export const SINGLETON_CUSTOM_TYPES = ["trimegisto-context"] as const;
 
 /** Custom types that are pure progress and can be capped. */
 export const PROGRESS_CUSTOM_TYPES = ["trimegisto-log", "trimegisto-harvest"] as const;
+/** Batch reconciliations: cap the history so long sessions do not bloat. */
+export const RESULT_CUSTOM_TYPES = ["trimegisto-results"] as const;
 
 const PROGRESS = new Set<string>(PROGRESS_CUSTOM_TYPES);
+const RESULTS = new Set<string>(RESULT_CUSTOM_TYPES);
 const SINGLETON = new Set<string>(SINGLETON_CUSTOM_TYPES);
 
 export interface PrunableMessage {
@@ -67,6 +72,7 @@ export function pruneContextMessages<T extends PrunableMessage>(
   // Walk backwards so the most recent entries win.
   const drop = new Set<number>();
   let keptProgress = 0;
+  let keptResults = 0;
   let keptSingleton = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i] as PrunableMessage | undefined;
@@ -76,6 +82,9 @@ export function pruneContextMessages<T extends PrunableMessage>(
     if (PROGRESS.has(ct)) {
       if (keptProgress >= cap) { drop.add(i); continue; }
       keptProgress++;
+    } else if (RESULTS.has(ct)) {
+      if (keptResults >= MAX_RESULT_MESSAGES) { drop.add(i); continue; }
+      keptResults++;
     } else if (SINGLETON.has(ct)) {
       if (keptSingleton >= 1) { drop.add(i); continue; }
       keptSingleton++;

@@ -151,6 +151,28 @@ export function shouldRequireDelegation(input: GateDecisionInput): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Malformed textual tool calls (local-model failure mode)
+// ---------------------------------------------------------------------------
+
+/**
+ * Some local models (observed with qwen on llama-infra) sometimes emit the
+ * tool call as literal assistant text instead of a structured tool call:
+ *   <tool_call>
+ *   <function=bash>
+ *   <parameter=command>...</parameter>
+ * Detecting this lets the extension steer the agent to retry with a real tool
+ * call and prevents the parent from accepting a "done" agent that never ran
+ * any tool.
+ */
+export function looksLikeMalformedToolcall(text: string | undefined): boolean {
+  const s = String(text ?? "");
+  if (!s.trim()) return false;
+  return /<tool_call>\s*<function=|<function=[^>\n]+>\s*<parameter=/i.test(s)
+    || /<\/tool_call>/i.test(s)
+    || /<parameter=[^>\n]+>[\s\S]*<\/parameter>/i.test(s);
+}
+
+// ---------------------------------------------------------------------------
 // Mutating tool-call detection
 // ---------------------------------------------------------------------------
 
@@ -248,9 +270,32 @@ function isReadOnlyInvocation(tokens: string[]): boolean {
   return false;
 }
 
-/** Split on shell separators, keeping only non-empty trimmed segments. */
+/**
+ * Split on shell separators OUTSIDE quotes, keeping non-empty trimmed segments.
+ * The old naive split broke on `sed 's|/test.yaml||'`, producing bogus
+ * segments and classifying read-only grep/sed pipelines as mutating bash.
+ */
 function splitSegments(cmd: string): string[] {
-  return cmd.split(/\|\||&&|[|;\n]/).map(s => s.trim()).filter(Boolean);
+  const s = String(cmd ?? "");
+  const out: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      cur += ch;
+      if (ch === quote && s[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+    if (ch === "\\" && i + 1 < s.length) { cur += ch + s[++i]; continue; }
+    if (ch === "&" && s[i + 1] === "&") { out.push(cur); cur = ""; i++; continue; }
+    if (ch === "|" && s[i + 1] === "|") { out.push(cur); cur = ""; i++; continue; }
+    if (ch === ";" || ch === "\n" || ch === "|") { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out.map(x => x.trim()).filter(Boolean);
 }
 
 /** Strip leading `VAR=...` assignments so `FOO=bar npm install` is seen as npm. */

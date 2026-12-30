@@ -156,7 +156,8 @@ function check(name: string, cond: boolean) {
 // ── Test 9: defaults still expose the guard knobs ─────────
 {
   console.log("Test 9 (defaults):");
-  check("default maxSpawnDepth = 5", DEFAULT_LOOP_CONFIG.maxSpawnDepth === 5);
+  check("default maxSpawnDepth = 1 (no nested spawns by default)", DEFAULT_LOOP_CONFIG.maxSpawnDepth === 1);
+  check("legacy maxSpawnDepth 5 is preserved only when explicitly configured", new LoopSupervisor({ maxSpawnDepth: 5 }).getConfig().maxSpawnDepth === 5);
   check("default turnLimitEnabled = false (off)", DEFAULT_LOOP_CONFIG.turnLimitEnabled === false);
   check("default maxAgentTurns = 50", DEFAULT_LOOP_CONFIG.maxAgentTurns === 50);
   check("default turnLimitGrace = 15", DEFAULT_LOOP_CONFIG.turnLimitGrace === 15);

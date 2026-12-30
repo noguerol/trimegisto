@@ -110,12 +110,12 @@ console.log("Test 1 (classifyModelFailure):");
   const timeout = classifyModelFailure({
     status: "error", turns: 0, output: "", stderr: "⏱ No first response", stopReason: "first_response_timeout",
   });
-  check("first-response timeout -> model-level timeout", timeout.modelLevel && timeout.kind === "timeout", timeout);
+  check("first-response timeout -> timeout but NOT model-level (local prefill)", !timeout.modelLevel && timeout.kind === "timeout", timeout);
 
   const idle = classifyModelFailure({
     status: "error", turns: 0, output: "", stderr: "", stopReason: "idle_timeout",
   });
-  check("idle timeout -> model-level timeout", idle.modelLevel && idle.kind === "timeout");
+  check("idle timeout -> timeout but NOT model-level (slow local model)", !idle.modelLevel && idle.kind === "timeout", idle);
 
   const spawn = classifyModelFailure({
     status: "error", turns: 0, output: "", stderr: "spawn ENOENT", stopReason: "spawn_error",

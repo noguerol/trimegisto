@@ -18,8 +18,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-/** Maximum age of a lock before it's considered stale (60 seconds) */
-const LOCK_TIMEOUT_MS = 60_000;
+/** Maximum age of a lock before it's considered stale (10 minutes, renewed). */
+const LOCK_TIMEOUT_MS = 10 * 60_000;
 
 /** Per-instance base directory for locks. Set by the main extension at startup. */
 let instanceDir: string | null = null;
@@ -39,6 +39,7 @@ export interface LockInfo {
   operation: "write" | "edit" | "bash";
   timestamp: number;
   cwd: string;
+  pid?: number;
 }
 
 export interface LockResult {
@@ -89,6 +90,22 @@ export function acquireLock(
   const absPath = resolvePath(filePath, cwd);
   const locksDir = getLocksDir();
 
+  // Serialize the check-then-create across processes with a short mutex.
+  const mutex = path.join(locksDir, ".acquire.lock");
+  const deadline = Date.now() + 3000;
+  let mutexFd: number | null = null;
+  while (Date.now() < deadline && mutexFd === null) {
+    try { mutexFd = fs.openSync(mutex, "wx"); }
+    catch {
+      try {
+        const st = fs.statSync(mutex);
+        if (Date.now() - st.mtimeMs > 5000) fs.unlinkSync(mutex);
+      } catch { /* ignore */ }
+      const until = Date.now() + 8;
+      while (Date.now() < until) { /* spin */ }
+    }
+  }
+  try {
   // Clean stale locks first
   cleanupStaleLocks();
 
@@ -118,6 +135,7 @@ export function acquireLock(
     operation,
     timestamp: Date.now(),
     cwd,
+    pid: process.pid,
   };
 
   try {
@@ -139,6 +157,23 @@ export function acquireLock(
       },
     };
   }
+  } finally {
+    if (mutexFd !== null) { try { fs.closeSync(mutexFd); } catch { /* ignore */ } }
+    try { fs.unlinkSync(mutex); } catch { /* ignore */ }
+  }
+}
+
+/** Refresh (heartbeat) a lock so a long task does not lose it. */
+export function refreshLock(lockId: string): boolean {
+  try {
+    const p = lockFilePath(lockId);
+    const lock = JSON.parse(fs.readFileSync(p, "utf-8")) as LockInfo;
+    lock.timestamp = Date.now();
+    const tmp = p + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(lock, null, 2), { encoding: "utf-8", mode: 0o600 });
+    fs.renameSync(tmp, p);
+    return true;
+  } catch { return false; }
 }
 
 /**

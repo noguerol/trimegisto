@@ -33,6 +33,7 @@ export function saveConfig(config: TrimegistoConfig): void {
         systemPrompt: config.active.systemPrompt,
         maxParallel: config.active.maxParallel,
         compactionThreshold: config.active.compactionThreshold,
+        watchdog: config.active.watchdog,
         enabled: config.active.enabled,
         redundantModels: config.active.redundantModels ?? [],
       },
@@ -43,6 +44,7 @@ export function saveConfig(config: TrimegistoConfig): void {
         systemPrompt: config.t1.systemPrompt,
         maxParallel: config.t1.maxParallel,
         compactionThreshold: config.t1.compactionThreshold,
+        watchdog: config.t1.watchdog,
         redundantModels: config.t1.redundantModels ?? [],
       },
       t2: {
@@ -52,6 +54,7 @@ export function saveConfig(config: TrimegistoConfig): void {
         systemPrompt: config.t2.systemPrompt,
         maxParallel: config.t2.maxParallel,
         compactionThreshold: config.t2.compactionThreshold,
+        watchdog: config.t2.watchdog,
         redundantModels: config.t2.redundantModels ?? [],
       },
       t3: {
@@ -61,6 +64,7 @@ export function saveConfig(config: TrimegistoConfig): void {
         systemPrompt: config.t3.systemPrompt,
         maxParallel: config.t3.maxParallel,
         compactionThreshold: config.t3.compactionThreshold,
+        watchdog: config.t3.watchdog,
         redundantModels: config.t3.redundantModels ?? [],
       },
       enabled: config.enabled,
@@ -98,7 +102,7 @@ export function saveConfig(config: TrimegistoConfig): void {
  * Returns null if no config file exists or it's corrupted.
  */
 export function loadConfig(): {
-  active?: Partial<{ model: string; tools: string[]; extraArgs: string[]; systemPrompt: string; maxParallel: number; compactionThreshold: number; enabled: boolean; redundantModels: string[] }>;
+  active?: Partial<{ model: string; tools: string[]; extraArgs: string[]; systemPrompt: string; maxParallel: number; compactionThreshold: number; enabled: boolean; redundantModels: string[]; watchdog?: { firstResponseSeconds: number; idleSeconds: number; maxRuntimeSeconds: number } }>;
   t1?: Partial<{ model: string; tools: string[]; extraArgs: string[]; systemPrompt: string; maxParallel: number; compactionThreshold: number; redundantModels: string[] }>;
   t2?: Partial<{ model: string; tools: string[]; extraArgs: string[]; systemPrompt: string; maxParallel: number; compactionThreshold: number; redundantModels: string[] }>;
   t3?: Partial<{ model: string; tools: string[]; extraArgs: string[]; systemPrompt: string; maxParallel: number; compactionThreshold: number; redundantModels: string[] }>;

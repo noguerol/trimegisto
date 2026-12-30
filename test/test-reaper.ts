@@ -36,9 +36,9 @@ console.log("Test 1 (defaults):");
   const cfg = getDefaultConfig();
   check("reaper present in default config", cfg.reaper !== undefined);
   check("reaper enabled by default", cfg.reaper.enabled === true);
-  check("reaper terminalIdleSeconds = 300", cfg.reaper.terminalIdleSeconds === 300);
+  check("reaper terminalIdleSeconds = 30", cfg.reaper.terminalIdleSeconds === 30);
   check("REAPER_DEFAULTS.enabled = true", REAPER_DEFAULTS.enabled === true);
-  check("REAPER_DEFAULTS.terminalIdleSeconds = 300", REAPER_DEFAULTS.terminalIdleSeconds === 300);
+  check("REAPER_DEFAULTS.terminalIdleSeconds = 30", REAPER_DEFAULTS.terminalIdleSeconds === 30);
 }
 
 console.log("Test 2 (sanitizeReaperConfig edge cases):");
@@ -73,10 +73,10 @@ console.log("Test 3 (setReaperConfig / getReaperConfig):");
   check("terminalIdleMs=0 (instant)", getReaperConfig().terminalIdleMs === 0);
 
   setReaperConfig({ terminalIdleMs: -100 });
-  check("negative -> fallback 300000", getReaperConfig().terminalIdleMs === 300000);
+  check("negative -> fallback 300000", getReaperConfig().terminalIdleMs === 30000);
 
   setReaperConfig({ terminalIdleMs: NaN });
-  check("NaN -> fallback 300000", getReaperConfig().terminalIdleMs === 300000);
+  check("NaN -> fallback 300000", getReaperConfig().terminalIdleMs === 30000);
 
   setReaperConfig({ terminalIdleMs: 1e15 });
   check("1e15 -> clamped to MAX_TIMER_MS", getReaperConfig().terminalIdleMs === 2147483647);

@@ -12,6 +12,7 @@ import {
   getAgentCounts,
   getAgents,
   getLoopSupervisor,
+  getArchivedUsage,
   agentIdleMs,
   type AgentCounts,
 } from "./agent-manager.ts";
@@ -44,12 +45,11 @@ export function requestDashboardRender(): void {
 const metricsLatch = new ValueLatch(METRICS_HOLD_MS);
 
 /** Latched view of the live throughput + active token sums for one render. */
-function freshMetrics(now: number) {
-  const speedNow = computeSessionSpeed();
-  return {
-    decodeSum: metricsLatch.update("decodeSum", speedNow.decodeSum, now),
-    avgPrefill: metricsLatch.update("avgPrefill", speedNow.avgPrefill, now),
-  };
+function freshMetrics(_now: number) {
+  // Accuracy over blink smoothing: aggregate rates must reflect the agents
+  // that are ACTUALLY generating right now (the old 5s latch kept stale rates
+  // and stale prefill averages alive after agents finished/idled).
+  return computeSessionSpeed();
 }
 
 /** Count of cross-agent near-duplicate output pairs (swarm guard). */
@@ -68,13 +68,16 @@ function computeSessionTotals() {
   let activeCount = 0;
   let activeOutput = 0, activeInput = 0;
 
+  const archived = getArchivedUsage();
+  totalInput += archived.input; totalOutput += archived.output;
+  totalCost += archived.cost; totalTurns += archived.turns;
   for (const agent of getAgents().values()) {
     totalInput += agent.usage.input;
     totalOutput += agent.usage.output;
     totalCost += agent.usage.cost;
     totalTurns += agent.usage.turns;
 
-    if (agent.status === "running") {
+    if (agent.status === "running" || agent.status === "waiting") {
       activeCount++;
       activeOutput += agent.usage.output;
       activeInput += agent.usage.input;
@@ -97,7 +100,7 @@ function computeSessionSpeed() {
     if (s.phase === "decode" && s.decodeTokPerSec > 0) {
       decodeSum += s.decodeTokPerSec;
     }
-    if (s.prefillTokPerSec > 0) {
+    if (s.phase === "prefill" && s.prefillTokPerSec > 0) {
       prefillSum += s.prefillTokPerSec;
       prefillCount++;
     }
@@ -118,7 +121,7 @@ function computeSessionSpeed() {
  *   ↓38.1t/s generation, live while streaming and authoritative afterwards
  */
 function speedSuffix(s: SpeedSnapshot | null, fmt: (n: number) => string): string {
-  if (!s) return "";
+  if (!s || s.phase === "idle") return "";
   const parts: string[] = [];
   if (s.phase === "prefill") {
     parts.push(`↑${formatElapsed(s.prefillElapsedMs)}`);
@@ -235,7 +238,6 @@ export function createDashboardWidget(ctx: ExtensionContext) {
             if (agent.usage.cost > 0) {
               detailLine += ` 💰${fmtCost(agent.usage.cost)}`;
             }
-            detailLine += speedSuffix(speed.snapshot(agent.id), fmtSpeed);
           }
 
           lines.push(detailLine);
@@ -256,7 +258,7 @@ export function createDashboardWidget(ctx: ExtensionContext) {
         const session = computeSessionTotals();
         if (session.totalInput > 0 || session.totalOutput > 0) {
           const sessionParts: string[] = [];
-          sessionParts.push(`∑ 📥${fmtTokens(session.totalInput)}`);
+          sessionParts.push(`∑ session 📥${fmtTokens(session.totalInput)}`);
           sessionParts.push(`📤${fmtTokens(session.totalOutput)}`);
           if (session.totalCost > 0) {
             sessionParts.push(`💰${fmtCost(session.totalCost)}`);
@@ -367,13 +369,13 @@ export function createCompactWidget(ctx: ExtensionContext) {
         if (sSpeed.avgPrefill > 0) {
           aggParts.push(`↑${fmtSpeed(sSpeed.avgPrefill)}t/s`);
         }
-        // Session totals are monotonic, so the token numbers only grow instead
-        // of dropping every time one of the churning agents finishes.
-        if (session.totalOutput > 0) {
-          aggParts.push(`📤${fmtTokens(session.totalOutput)}`);
+        // Active aggregate tokens match the agents shown as active; the
+        // idle branch below shows the monotonic session totals instead.
+        if (session.activeOutput > 0) {
+          aggParts.push(`📤${fmtTokens(session.activeOutput)}`);
         }
-        if (session.totalInput > 0) {
-          aggParts.push(`📥${fmtTokens(session.totalInput)}`);
+        if (session.activeInput > 0) {
+          aggParts.push(`📥${fmtTokens(session.activeInput)}`);
         }
         line += aggParts.join(" ");
 

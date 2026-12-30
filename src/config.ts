@@ -20,9 +20,8 @@ const DEFAULT_PROMPTS: Record<string, string> = {
   active: `You are Trimegisto T0 (ACTIVE): default coordinator/worker using the main pi model.
 
 Operational rule:
-- 2+ independent subtasks/files/areas/checks => your FIRST action is a trimegisto_spawn batch; never do decomposable work serially first, then integrate and synthesize the workers' results.
-- Subtasks must be DISJOINT: never two agents on the same file or question. "Scouts" (same task, different angle) only for verification/consensus.
-- Skip spawning only for trivial/indivisible work. Prefer active/t0 for mass parallel work across DIFFERENT files/areas.
+- Execute your assigned task directly and return a concrete verdict. Nested spawning is disabled: do NOT call trimegisto_spawn.
+- Stay strictly inside the files/target assigned to you; never edit a file owned by another agent.
 - Publish key findings with trimegisto_note so other agents can reuse them instead of re-deriving.
 - Track files you read with file_read_track so other agents are alerted when they change and can reuse your exploration.
 - Escalate only hard planning/architecture to T1; use T2/T3 only if configured.
@@ -31,18 +30,18 @@ IDs: t0a/t0b active, t1a planner, t2a solver, t3a worker.`,
   t1: `You are Trimegisto T1: expensive deep-planning tier.
 
 Use for architecture, strategy, hard analysis, trade-offs, risk, synthesis.
-Delegate routine execution to t0/t2/t3 with trimegisto_spawn.
-Decomposable => batch-spawn first; never do routine/mechanical work yourself.
+Execute the assigned task directly; do NOT call trimegisto_spawn (nested spawning is disabled).
+Nested spawning is disabled: execute the assigned task directly and do NOT call trimegisto_spawn.
 
 IDs: t1a/t1b; workers: t0a/t2a/t3a.`,
   t2: `You are Trimegisto T2: economical solver.
 
 Handle medium-complexity debugging, review, data transforms, and multi-step tasks.
-Be direct. Decomposable => batch-spawn subtasks first; delegate trivial mechanical work to T3, escalate genuinely hard work to T1.`,
+Be direct. Nested spawning is disabled: execute the assigned task directly and do NOT call trimegisto_spawn.`,
   t3: `You are Trimegisto T3: fast mechanical worker with limited reasoning.
 
 Handle translation, parsing, formatting, counting, sorting, filtering, simple file ops/commands.
-Be fast, precise, concise. Decomposable => batch-spawn subtasks first. No deep reasoning; escalate that to T2/T1.`,
+Be fast, precise, concise. Nested spawning is disabled: execute the assigned task directly and do NOT call trimegisto_spawn.`,
 };
 
 /** Agent definition from markdown file */
@@ -146,9 +145,14 @@ export function buildTierConfig(
 
   const defaults = getTierDefaults(tier);
 
-  const systemPrompt = savedConfig?.systemPrompt
+  let systemPrompt = savedConfig?.systemPrompt
     || agentDef?.systemPrompt
     || defaults.systemPrompt;
+  // Legacy saved prompts told workers to "prefer spawning several t0 workers on
+  // the SAME repo/task family", which contradicts the disjoint-subtask rule and
+  // produced duplicate agents. Neutralise that instruction on load.
+  systemPrompt = systemPrompt.replace(/Prefer spawning several t0 workers on the SAME repo\/task family[^\n]*/gi,
+    "Never spawn workers on the SAME file or target: subtasks must be DISJOINT.");
 
   // A model override in saved config takes precedence
   const model = savedConfig?.model || agentDef?.model || defaults.model;
@@ -163,7 +167,7 @@ export function buildTierConfig(
   // spawned worker can read/advance the project plan of the session it belongs
   // to (the plan file is cwd-scoped). Unknown tool names are ignored by pi, so
   // this is harmless when t-plan is not installed.
-  const ESSENTIAL_TOOLS = ["trimegisto_spawn", "file_read_track", "trimegisto_note", "file_lock", "file_unlock", "plan_manager"];
+  const ESSENTIAL_TOOLS = ["file_read_track", "trimegisto_note", "trimegisto_claim", "file_lock", "file_unlock", "plan_manager"];
   const resolvedTools = [...new Set([...(Array.isArray(tools) ? tools : []), ...ESSENTIAL_TOOLS])];
 
   const extraArgs = savedConfig?.extraArgs || defaults.extraArgs;
@@ -182,6 +186,7 @@ export function buildTierConfig(
   // redundantModels: saved config > defaults (never from agent files)
   const redundantModels = savedConfig?.redundantModels ?? defaults.redundantModels ?? [];
 
+  const watchdog = (savedConfig as any)?.watchdog ?? defaults.watchdog;
   return {
     enabled,
     model,
@@ -190,6 +195,7 @@ export function buildTierConfig(
     compactionThreshold: typeof compactionThreshold === "number" ? compactionThreshold : defaults.compactionThreshold,
     tools: resolvedTools,
     extraArgs,
+    watchdog,
     redundantModels,
   };
 }
@@ -203,7 +209,8 @@ function getTierDefaults(tier: AgentTier): TierConfig {
         systemPrompt: DEFAULT_PROMPTS.active,
         maxParallel: 4,
         compactionThreshold: 0,
-        tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "trimegisto_spawn", "file_read_track", "trimegisto_note", "plan_manager"],
+        watchdog: { firstResponseSeconds: 300, idleSeconds: 900, maxRuntimeSeconds: 0 },
+        tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "file_read_track", "trimegisto_note", "trimegisto_claim", "plan_manager"],
         extraArgs: [],
         redundantModels: [],
       };
@@ -214,7 +221,8 @@ function getTierDefaults(tier: AgentTier): TierConfig {
         systemPrompt: DEFAULT_PROMPTS.t1,
         maxParallel: 1,
         compactionThreshold: 0,
-        tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "trimegisto_spawn", "file_read_track", "trimegisto_note", "plan_manager"],
+        watchdog: { firstResponseSeconds: 300, idleSeconds: 900, maxRuntimeSeconds: 0 },
+        tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "file_read_track", "trimegisto_note", "trimegisto_claim", "plan_manager"],
         extraArgs: [],
         redundantModels: [],
       };
@@ -225,7 +233,8 @@ function getTierDefaults(tier: AgentTier): TierConfig {
         systemPrompt: DEFAULT_PROMPTS.t2,
         maxParallel: 4,
         compactionThreshold: 0,
-        tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "trimegisto_spawn", "file_read_track", "trimegisto_note", "plan_manager"],
+        watchdog: { firstResponseSeconds: 300, idleSeconds: 900, maxRuntimeSeconds: 0 },
+        tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "file_read_track", "trimegisto_note", "trimegisto_claim", "plan_manager"],
         extraArgs: [],
         redundantModels: [],
       };
@@ -236,7 +245,8 @@ function getTierDefaults(tier: AgentTier): TierConfig {
         systemPrompt: DEFAULT_PROMPTS.t3,
         maxParallel: 4,
         compactionThreshold: 0,
-        tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "trimegisto_spawn", "file_read_track", "trimegisto_note", "plan_manager"],
+        watchdog: { firstResponseSeconds: 300, idleSeconds: 900, maxRuntimeSeconds: 0 },
+        tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "file_read_track", "trimegisto_note", "trimegisto_claim", "plan_manager"],
         extraArgs: [],
         redundantModels: [],
       };
@@ -265,7 +275,7 @@ export function getDefaultConfig(): TrimegistoConfig {
     },
     loopSupervisor: {
       enabled: true,
-      maxSpawnDepth: 5,
+      maxSpawnDepth: 1,
       turnLimitEnabled: false,
       maxAgentTurns: 50,
       turnLimitGrace: 15,
@@ -377,13 +387,29 @@ export const WATCHDOG_DEFAULTS = {
 } as const;
 
 /** Current on-disk config schema version. Bumped when a migration is needed. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /**
  * Built-in compaction thresholds shipped before schema v3. Trimegisto used to
  * force proactive compaction at these percentages; from v3 on, 0 means "off"
  * (let pi decide with its native setting).
  */
+/**
+ * Migrate legacy defaults that were proven harmful in long local-model runs:
+ * recursive nesting (maxSpawnDepth 5) and a 5-minute reaper delay (300 s).
+ * Only the old built-in defaults are migrated; explicit non-default values stay.
+ */
+export function migrateLegacyDefaults(
+  saved: Partial<Record<string, any>> | undefined,
+  savedSchemaVersion: number | undefined,
+): { loopMaxSpawnDepth?: number; reaperTerminalIdleSeconds?: number } {
+  const out: { loopMaxSpawnDepth?: number; reaperTerminalIdleSeconds?: number } = {};
+  if ((savedSchemaVersion ?? 0) >= SCHEMA_VERSION) return out;
+  if (saved?.loopSupervisor?.maxSpawnDepth === 5) out.loopMaxSpawnDepth = 1;
+  if (saved?.reaper?.terminalIdleSeconds === 300) out.reaperTerminalIdleSeconds = 30;
+  return out;
+}
+
 export const OLD_DEFAULT_COMPACTION: Record<AgentTier, number> = {
   active: 85,
   t1: 65,

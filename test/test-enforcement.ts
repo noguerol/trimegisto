@@ -20,6 +20,7 @@ import {
   isMutatingToolCall,
   formatDelegationGateReason,
   formatGateStatus,
+  looksLikeMalformedToolcall,
 } from "../src/enforcement.ts";
 
 let passed = 0;
@@ -148,6 +149,15 @@ console.log("messages:");
   check("formatGateStatus off", formatGateStatus(false, false, 0) === "gate: off");
   check("formatGateStatus required", /required/.test(formatGateStatus(true, false, 1)));
   check("formatGateStatus launched", /launched/.test(formatGateStatus(true, true, 2)));
+}
+
+console.log("malformed textual tool calls:");
+{
+  check("detects <tool_call><function=...>", looksLikeMalformedToolcall("<tool_call>\n<function=bash>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>") === true);
+  check("detects bare function+parameter", looksLikeMalformedToolcall("x <function=bash><parameter=command>ls</parameter>") === true);
+  check("normal prose is not malformed", looksLikeMalformedToolcall("I will run ls now") === false);
+  check("empty is not malformed", looksLikeMalformedToolcall("") === false);
+  check("JSON tool example is not malformed", looksLikeMalformedToolcall('{"function":"bash","arguments":{"command":"ls"}}') === false);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

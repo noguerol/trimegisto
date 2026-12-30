@@ -138,7 +138,7 @@ try {
     const hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4";
     const filler = "c".repeat(40);
     const prose = "This is just a long natural language sentence.";
-    const filePath = "/home/user/projects/very-long-directory-name/src/file.ts";
+    const filePath = "/opt/projects/very-long-directory-name/src/file.ts";
     const bearer = "Bearer " + "d".repeat(40);
     const r: any = redactSecrets({ sk, ghp, hex, filler, prose, filePath, bearer });
     check("sk- value redacted", r.sk === "<redacted>", r.sk);
@@ -288,8 +288,8 @@ try {
   console.log("Env parsing:");
   {
     const on = (v?: string): boolean => diagnosticsEnabledFromEnv({ TRIMEGISTO_CAPTURE_PAYLOADS: v });
-    check("unset => true", diagnosticsEnabledFromEnv({}) === true);
-    check("undefined => true", on(undefined) === true);
+    check("unset => false (opt-in)", diagnosticsEnabledFromEnv({}) === false);
+    check("undefined => false (opt-in)", on(undefined) === false);
     check('"1" => true', on("1") === true);
     check('"0" => false', on("0") === false);
     check('"false" => false', on("false") === false);

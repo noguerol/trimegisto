@@ -27,6 +27,18 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { publishNote } from "./shared-context.ts";
 import { drainAgentControls } from "./agent-control.ts";
+import {
+  extractBashWritePaths,
+  workspaceRootsForCommand,
+  findReservationConflict,
+  reserveWorkspaceFiles,
+  releaseWorkspaceReservations,
+  recordWorkspaceFileWrite,
+  publishWorkspaceClaim,
+  getWorkspaceNotificationsDir,
+  getWorkspaceNotesDir,
+} from "./workspace-registry.ts";
+import { isMutatingBashCommand, looksLikeMalformedToolcall } from "./enforcement.ts";
 
 /** Per-instance IPC directory, set by the main extension via env var */
 const INSTANCE_DIR = process.env.TRIMEGISTO_INSTANCE_DIR || path.join(
@@ -57,7 +69,7 @@ function writeRequest(tier: string, task: string, parentId: string, cwd: string)
  * Uses fs.promises + setTimeout polling instead of synchronous blocking.
  * This prevents freezing the sub-agent process during spawn-wait.
  */
-async function waitForResponse(requestId: string, timeoutMs: number = Number(process.env.TRIMEGISTO_SPAWN_WAIT_MS || 180_000)): Promise<any> {
+async function waitForResponse(requestId: string, timeoutMs: number = Number(process.env.TRIMEGISTO_SPAWN_WAIT_MS || 120_000)): Promise<any> {
   const responsesDir = path.join(INSTANCE_DIR, "responses");
   const respPath = path.join(responsesDir, `${requestId}.json`);
   const deadline = Date.now() + timeoutMs;
@@ -160,8 +172,8 @@ function acquireFileLock(
     try {
       const data = fs.readFileSync(path.join(locksDir, entry.name), "utf-8");
       const lock = JSON.parse(data) as LockInfo;
-      // Clean stale (>60s)
-      if (now - lock.timestamp > 60_000) {
+      // Clean stale (>10min lease)
+      if (now - lock.timestamp > 10 * 60_000) {
         try { fs.unlinkSync(path.join(locksDir, entry.name)); } catch { /* ignore */ }
         continue;
       }
@@ -214,34 +226,55 @@ function getNotificationsDir(): string {
   return dir;
 }
 
-function trackFileRead(agentId: string, filePath: string): void {
-  const dir = getNotificationsDir();
-  const registryFile = path.join(dir, `.readreg-${agentId}.json`);
-  let files: string[] = [];
-  try {
-    if (fs.existsSync(registryFile)) {
-      files = JSON.parse(fs.readFileSync(registryFile, "utf-8"));
-    }
-  } catch { /* ignore */ }
-  const absPath = path.resolve(filePath);
-  if (!files.includes(absPath)) {
-    files.push(absPath);
-    if (files.length > 50) files = files.slice(-50);
+function trackFileRead(agentId: string, filePath: string, cwd?: string): void {
+  const dirs = [getNotificationsDir()];
+  try { if (cwd) dirs.push(getWorkspaceNotificationsDir(cwd)); } catch { /* ignore */ }
+  const absPath = path.resolve(cwd || process.cwd(), filePath);
+  for (const dir of dirs) {
+    const registryFile = path.join(dir, `.readreg-${agentId}.json`);
+    let files: string[] = [];
     try {
-      fs.writeFileSync(registryFile, JSON.stringify(files), { encoding: "utf-8", mode: 0o600 });
+      if (fs.existsSync(registryFile)) files = JSON.parse(fs.readFileSync(registryFile, "utf-8"));
     } catch { /* ignore */ }
+    if (!files.includes(absPath)) {
+      files.push(absPath);
+      if (files.length > 50) files = files.slice(-50);
+      try { fs.writeFileSync(registryFile, JSON.stringify(files), { encoding: "utf-8", mode: 0o600 }); } catch { /* ignore */ }
+    }
   }
 }
 
-function getReadFiles(agentId: string): Set<string> {
-  const registryFile = path.join(getNotificationsDir(), `.readreg-${agentId}.json`);
+/** Broadcast a file change to the shared workspace notification dir. */
+function broadcastWorkspaceChange(cwd: string | undefined, agentId: string, filePath: string, operation: string): void {
+  if (!cwd) return;
   try {
-    if (fs.existsSync(registryFile)) {
-      const files = JSON.parse(fs.readFileSync(registryFile, "utf-8")) as string[];
-      return new Set(files);
-    }
+    const dir = getWorkspaceNotificationsDir(cwd);
+    const notif = {
+      notificationId: `ctx-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      filePath: path.resolve(cwd, filePath),
+      modifiedBy: agentId,
+      operation,
+      timestamp: Date.now(),
+      summary: `${agentId} ${operation} ${path.basename(filePath)}`,
+    };
+    fs.writeFileSync(path.join(dir, `${notif.notificationId}.json`), JSON.stringify(notif), { encoding: "utf-8", mode: 0o600 });
   } catch { /* ignore */ }
-  return new Set();
+}
+
+function getReadFiles(agentId: string, cwd?: string): Set<string> {
+  const out = new Set<string>();
+  const dirs = [getNotificationsDir()];
+  try { if (cwd) dirs.push(getWorkspaceNotificationsDir(cwd)); } catch { /* ignore */ }
+  for (const dir of dirs) {
+    const registryFile = path.join(dir, `.readreg-${agentId}.json`);
+    try {
+      if (fs.existsSync(registryFile)) {
+        const files = JSON.parse(fs.readFileSync(registryFile, "utf-8")) as string[];
+        for (const f of files) out.add(f);
+      }
+    } catch { /* ignore */ }
+  }
+  return out;
 }
 
 interface ContextAlert {
@@ -252,52 +285,46 @@ interface ContextAlert {
   message: string;
 }
 
-function pollContextAlerts(agentId: string): ContextAlert[] {
+function pollContextAlerts(agentId: string, cwd?: string): ContextAlert[] {
   const alerts: ContextAlert[] = [];
-  const dir = getNotificationsDir();
-  const watchedFiles = getReadFiles(agentId);
-
+  const dirs = [getNotificationsDir()];
+  try { if (cwd) dirs.push(getWorkspaceNotificationsDir(cwd)); } catch { /* ignore */ }
+  const watchedFiles = getReadFiles(agentId, cwd);
   if (watchedFiles.size === 0) return [];
 
-  let entries: fs.Dirent[];
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
-
-  const processedFile = path.join(dir, `.processed-${agentId}`);
+  const processedFile = path.join(getNotificationsDir(), `.processed-${agentId}`);
   let processed: string[] = [];
   try {
-    if (fs.existsSync(processedFile)) {
-      processed = JSON.parse(fs.readFileSync(processedFile, "utf-8"));
-    }
+    if (fs.existsSync(processedFile)) processed = JSON.parse(fs.readFileSync(processedFile, "utf-8"));
   } catch { /* ignore */ }
 
-  for (const entry of entries) {
-    if (!entry.name.endsWith(".json") || entry.name.startsWith(".")) continue;
-    const fPath = path.join(dir, entry.name);
-    try {
-      const data = fs.readFileSync(fPath, "utf-8");
-      const notif = JSON.parse(data);
-      if (notif.modifiedBy === agentId) continue;
-      if (processed.includes(notif.notificationId)) continue;
-      const absNotifPath = path.resolve(notif.filePath);
-      if (!watchedFiles.has(absNotifPath)) continue;
-
-      alerts.push({
-        alertId: notif.notificationId,
-        filePath: notif.filePath,
-        modifiedBy: notif.modifiedBy,
-        timestamp: notif.timestamp,
-        message: `⚠️ Stale file: \`${path.basename(notif.filePath)}\` changed by \`${notif.modifiedBy}\` (${notif.operation}). Re-read before editing.`,
-      });
-      processed.push(notif.notificationId);
-    } catch { /* corrupt */ }
+  for (const dir of dirs) {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.name.endsWith(".json") || entry.name.startsWith(".")) continue;
+      const fPath = path.join(dir, entry.name);
+      try {
+        const notif = JSON.parse(fs.readFileSync(fPath, "utf-8"));
+        if (!notif || !notif.notificationId) continue;
+        if (notif.modifiedBy === agentId) continue;
+        if (processed.includes(notif.notificationId)) continue;
+        const absNotifPath = path.resolve(notif.filePath);
+        if (!watchedFiles.has(absNotifPath)) continue;
+        alerts.push({
+          alertId: notif.notificationId,
+          filePath: notif.filePath,
+          modifiedBy: notif.modifiedBy,
+          timestamp: notif.timestamp,
+          message: `⚠️ Stale file: \`${path.basename(notif.filePath)}\` changed by \`${notif.modifiedBy}\` (${notif.operation}). Re-read before editing.`,
+        });
+        processed.push(notif.notificationId);
+      } catch { /* corrupt */ }
+    }
   }
 
-  // Save processed IDs
   if (processed.length > 100) processed = processed.slice(-100);
-  try {
-    fs.writeFileSync(processedFile, JSON.stringify(processed), { encoding: "utf-8", mode: 0o600 });
-  } catch { /* ignore */ }
-
+  try { fs.writeFileSync(processedFile, JSON.stringify(processed), { encoding: "utf-8", mode: 0o600 }); } catch { /* ignore */ }
   return alerts;
 }
 
@@ -394,6 +421,20 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, onUpdate, ctx) {
       const parentId = myAgentId;
 
+      // Nested spawning is disabled by default (maxSpawnDepth=1). Return a
+      // clear, non-retryable instruction instead of a scary "depth exceeded"
+      // error so the worker proceeds directly with its own task.
+      if (process.env.TRIMEGISTO_ALLOW_SPAWN === "0") {
+        return {
+          content: [{
+            type: "text",
+            text: "⛔ Nested spawning is disabled for workers. Do NOT retry this tool: execute your assigned task directly with the regular tools (read/bash/edit/write) and finish with your verdict.",
+          }],
+          details: { disabled: true },
+          isError: true,
+        };
+      }
+
       // Normalize: support both batch {tasks: [...]} and legacy single {tier, task}
       let tasks: Array<{ tier: string; task: string; cwd: string }>;
       const defaultCwd = (params as any).cwd || ctx.cwd;
@@ -477,16 +518,20 @@ export default function (pi: ExtensionAPI) {
       const results: any[] = [];
       const errors: string[] = [];
       const startTime = Date.now();
-      const PER_REQUEST_TIMEOUT = Number(process.env.TRIMEGISTO_SPAWN_WAIT_MS || 180_000); // bounded wait per request
+      const PER_REQUEST_TIMEOUT = Number(process.env.TRIMEGISTO_SPAWN_WAIT_MS || 120_000); // bounded wait per request
 
       try {
-        for (const requestId of requestIds) {
+        // Wait for all children CONCURRENTLY (not one 180s window after another):
+        // the old sequential loop multiplied the wait by the number of children.
+        const waited = await Promise.all(requestIds.map(async (requestId) => {
           const elapsed = Date.now() - startTime;
           const remainingTimeout = Math.max(30_000, PER_REQUEST_TIMEOUT - elapsed);
           const response = await waitForResponse(requestId, remainingTimeout);
-
+          return { requestId, response };
+        }));
+        for (const { requestId, response } of waited) {
           if (!response || !response.result) {
-            errors.push(`Request ${requestId}: no response (timeout after ${Math.round(elapsed / 1000)}s). The spawned agent may still be running.`);
+            errors.push(`Request ${requestId}: no response (timeout; the spawned agent may still be running).`);
             continue;
           }
           results.push(response.result);
@@ -621,7 +666,7 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
       const absPath = path.resolve(params.file_path);
       myReadFiles.add(absPath);
-      trackFileRead(myAgentId, params.file_path);
+      trackFileRead(myAgentId, params.file_path, _ctx?.cwd);
       return {
         content: [{
           type: "text",
@@ -644,7 +689,7 @@ export default function (pi: ExtensionAPI) {
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
-      const res = publishNote(INSTANCE_DIR, myAgentId, params.text);
+      const res = publishNote(INSTANCE_DIR, myAgentId, params.text, process.env.TRIMEGISTO_WORKSPACE_DIR || _ctx?.cwd);
       if (res.ok) {
         return {
           content: [{ type: "text", text: `✓ Note published (${res.noteId}). Other agents will see it in their shared context.` }],
@@ -659,13 +704,165 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // ── Tool: trimegisto_claim ──────────────────────────────
+  // Structured claim (key -> value) so contradicting decisions by parallel
+  // agents are detected instead of silently overwriting each other.
+  pi.registerTool({
+    name: "trimegisto_claim",
+    label: "Publish Claim (Trimegisto)",
+    description: "Publish a structured claim (e.g. key 'TST-029.origin' value 'community') so conflicting values from other agents are detected.",
+    promptSnippet: "Publish decisive facts: trimegisto_claim(key, value)",
+    parameters: Type.Object({
+      key: Type.String({ description: "Claim key, e.g. 'TST-029.origin' or 'file:version'" }),
+      value: Type.String({ description: "Claim value" }),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const cwd = process.env.TRIMEGISTO_WORKSPACE_DIR || ctx?.cwd || process.cwd();
+      const taskId = process.env.TRIMEGISTO_WORKSPACE_TASK_ID || `agent:${myAgentId}`;
+      const res = publishWorkspaceClaim(cwd, { taskId, agentId: myAgentId, key: params.key, value: params.value });
+      if (!res.ok) return { content: [{ type: "text", text: "⚠️ Claim not published (empty key)." }], details: {}, isError: true };
+      if (res.conflicts.length > 0) {
+        const c = res.conflicts[0];
+        return {
+          content: [{ type: "text", text: `⚠️ Claim published but CONFLICT detected for '${c.key}': ${c.a.agentId || c.a.taskId}=${c.a.value} vs ${c.b.agentId || c.b.taskId}=${c.b.value}. Surface this contradiction in your conclusion.` }],
+          details: { claimId: res.claim?.id, conflicts: res.conflicts },
+          isError: true,
+        };
+      }
+      return { content: [{ type: "text", text: `✓ Claim published: ${params.key} = ${params.value}` }], details: { claimId: res.claim?.id } };
+    },
+  });
+
+  // ── Workspace coordination hooks (locks, commits, reads/writes) ──
+  const myWorkspaceTaskId = () => process.env.TRIMEGISTO_WORKSPACE_TASK_ID || `agent:${myAgentId}`;
+
+  if (typeof pi.on === "function") {
+    pi.on("tool_call", async (event: any, ctx: any) => {
+      const toolName = String(event?.toolName ?? "").toLowerCase();
+      const input = (event?.input ?? {}) as Record<string, any>;
+      const cwd = process.env.TRIMEGISTO_WORKSPACE_DIR || ctx?.cwd || process.cwd();
+      lastSeenCwd = cwd;
+      const taskId = myWorkspaceTaskId();
+
+      if (toolName === "read") {
+        const p = input.path ?? input.file_path ?? input.filePath;
+        if (typeof p === "string" && p.trim()) trackFileRead(myAgentId, p, cwd);
+        return;
+      }
+
+      if (toolName === "edit" || toolName === "write") {
+        const p = input.path ?? input.file_path ?? input.filePath;
+        if (typeof p !== "string" || !p.trim()) return;
+        const files = [p];
+        const conflict = findReservationConflict(cwd, files, { taskId, agentId: myAgentId, cwd });
+        if (conflict) {
+          return {
+            block: true,
+            reason: `⛔ ${conflict.path} está reservado por ${conflict.reservation.agentId || conflict.reservation.taskId}. No lo pises; elige otro fichero o espera.`,
+          };
+        }
+        const res = reserveWorkspaceFiles(cwd, { taskId, agentId: myAgentId, files, cwd });
+        if (!res.ok) {
+          const r = res.conflict!;
+          return { block: true, reason: `⛔ ${r.path} reservado por ${r.reservation.agentId || r.reservation.taskId}.` };
+        }
+        return;
+      }
+
+      if (toolName === "bash" || toolName === "powershell") {
+        const cmd = String(input.command ?? "");
+        if (!isMutatingBashCommand(cmd)) return;
+        // Workers must never sweep in-flight work into git commits; the
+        // coordinator commits after reconciliation.
+        if (/\bgit\s+(?:[^;&|\n]*\s)?(?:add|commit|push|reset|checkout|restore|merge|rebase|clean)\b/i.test(cmd)) {
+          return {
+            block: true,
+            reason: "⛔ Los workers no pueden ejecutar git add/commit/reset/push: el coordinador único commitea tras la reconciliación. Deja los cambios en el árbol de trabajo.",
+          };
+        }
+        const files = extractBashWritePaths(cmd, cwd);
+        const bm = cmd.match(/\bbuild\.py\b[^\n]*--test\s+(TST-\d+)/i);
+        if (bm) {
+          for (const root of workspaceRootsForCommand(cmd, cwd)) {
+            files.push(path.join(root, "tests", `${bm[1]}-*/`));
+          }
+        }
+        if (files.length > 0) {
+          const conflict = findReservationConflict(cwd, files, { taskId, agentId: myAgentId, cwd });
+          if (conflict) {
+            return { block: true, reason: `⛔ El comando escribe ${conflict.path}, reservado por ${conflict.reservation.agentId || conflict.reservation.taskId}.` };
+          }
+          const res = reserveWorkspaceFiles(cwd, { taskId, agentId: myAgentId, files, cwd });
+          if (!res.ok) {
+            const r = res.conflict!;
+            return { block: true, reason: `⛔ ${r.path} reservado por ${r.reservation.agentId || r.reservation.taskId}.` };
+          }
+        }
+      }
+    });
+
+    pi.on("tool_result", async (event: any, ctx: any) => {
+      if (event?.isError) return;
+      const toolName = String(event?.toolName ?? "").toLowerCase();
+      const input = (event?.input ?? {}) as Record<string, any>;
+      const cwd = process.env.TRIMEGISTO_WORKSPACE_DIR || ctx?.cwd || process.cwd();
+      const taskId = myWorkspaceTaskId();
+      let p = "";
+      if (toolName === "edit" || toolName === "write") p = String(input.path ?? input.file_path ?? input.filePath ?? "");
+      if (!p && (toolName === "bash" || toolName === "powershell")) {
+        const paths = extractBashWritePaths(String(input.command ?? ""), cwd);
+        p = paths[0] || "";
+      }
+      if (p) {
+        try { recordWorkspaceFileWrite(cwd, { taskId, agentId: myAgentId, path: p, operation: toolName }); } catch { /* ignore */ }
+        broadcastWorkspaceChange(cwd, myAgentId, p, toolName);
+      }
+    });
+
+    // Malformed textual tool calls (local models emitting <tool_call> XML as
+    // plain text): steer the agent to retry with a real structured tool call.
+    let malformedPending = false;
+    let malformedSteers = 0;
+    pi.on("message_end", (event: any) => {
+      const msg = event?.message;
+      if (!msg || msg.role !== "assistant") return;
+      const parts = Array.isArray(msg.content) ? msg.content : [];
+      const hasRealToolCall = parts.some((c: any) => c && (c.type === "toolCall" || c.type === "tool_use" || c.type === "function_call"));
+      const text = parts.filter((c: any) => c && c.type === "text" && typeof c.text === "string").map((c: any) => c.text).join("\n")
+        || (typeof msg.content === "string" ? msg.content : "");
+      malformedPending = !hasRealToolCall && looksLikeMalformedToolcall(text);
+    });
+    pi.on("agent_before_settle", async () => {
+      if (!malformedPending || malformedSteers >= 2) return;
+      malformedPending = false;
+      malformedSteers++;
+      return {
+        entries: [{
+          type: "custom_message",
+          customType: "trimegisto-malformed-toolcall",
+          content: "Your previous reply contained a malformed textual tool call (<tool_call>/<function=...>) instead of a real tool call. Do NOT print tool-call markup: invoke the actual tool (bash/read/edit/write) with structured arguments, or return a concise final verdict if the task is done.",
+          display: false,
+        }],
+        continue: true,
+      };
+    });
+
+    pi.on("shutdown", () => {
+      try {
+        const cwd = process.env.TRIMEGISTO_WORKSPACE_DIR || process.cwd();
+        releaseWorkspaceReservations(cwd, { agentId: myAgentId });
+      } catch { /* ignore */ }
+    });
+  }
+
   // ── Context Polling ────────────────────────────────────
 
   // Periodically check for context invalidation notifications
   // and inject them as system messages so the agent knows to re-read
+  let lastSeenCwd = process.cwd();
   const pollInterval = setInterval(() => {
     try {
-      const alerts = pollContextAlerts(myAgentId);
+      const alerts = pollContextAlerts(myAgentId, lastSeenCwd);
       for (const alert of alerts) {
         pi.sendMessage({
           customType: "trimegisto-alert",

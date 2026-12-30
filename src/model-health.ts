@@ -129,8 +129,11 @@ export function classifyModelFailure(input: ModelFailureInput): ModelFailureClas
     return { modelLevel: true, kind: "spawn", reason: detail };
   }
 
+  // A slow local prefill or a watchdog timeout is NOT evidence that the model
+  // is broken: it is a timeout. Never trip the circuit breaker for it (keeping
+  // the kind for observability).
   if (TIMEOUT_STOP_REASONS.has(reason)) {
-    return { modelLevel: true, kind: "timeout", reason: detail };
+    return { modelLevel: false, kind: "timeout", reason: detail };
   }
 
   // The provider itself reported an error/abort and no answer text was produced.

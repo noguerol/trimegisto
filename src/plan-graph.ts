@@ -867,6 +867,27 @@ export function planBatch(tasks: PlanTaskInput[], options?: PlanOptions): PlanDe
   const isDiversity = (i: number): boolean => nodes[i].diversity === true;
   const isSequential = (i: number): boolean => nodes[i].sequential === true;
 
+  // Structured targets: two tasks naming DIFFERENT TST-XXX ids (or disjoint
+  // explicit write paths) are different work even when the prose template is
+  // nearly identical. Text-only similarity used to merge "upgrade TST-024"
+  // with "upgrade TST-025", dropping real tasks ("forced dedupe").
+  const tstIdsOf = (text: string): string[] => {
+    const out = new Set<string>();
+    const re = /\bTST[-_ ]?(\d{1,4})\b/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(String(text ?? ""))) !== null) out.add(`TST-${String(Number(m[1])).padStart(3, "0")}`);
+    return [...out].sort();
+  };
+  const nodeTst = nodes.map(nd => tstIdsOf(nd.task));
+  const tstDisjoint = (a: number, b: number): boolean => {
+    const ta = nodeTst[a], tb = nodeTst[b];
+    return ta.length > 0 && tb.length > 0 && !ta.some(x => tb.includes(x));
+  };
+  const tstOverlap = (a: number, b: number): boolean => {
+    const ta = nodeTst[a], tb = nodeTst[b];
+    return ta.length > 0 && tb.length > 0 && ta.some(x => tb.includes(x));
+  };
+
   // UNION-FIND over ALL similar pairs, not a greedy "similar to an already-kept
   // representative" pass. The greedy version leaked a real cluster: A~B >= t and
   // B~C >= t but A~C < t left A and C in different groups, so the same work ran
@@ -888,7 +909,8 @@ export function planBatch(tasks: PlanTaskInput[], options?: PlanOptions): PlanDe
       // QA re-checking the work it reviews) — merging it away would silently
       // drop the only result the coordinator is blocking on.
       if (isDiversity(i) || isDiversity(j) || isSequential(i) || isSequential(j)) continue;
-      if (similarity(i, j) >= threshold) {
+      if (tstDisjoint(i, j)) continue;
+      if (tstOverlap(i, j) || similarity(i, j) >= threshold) {
         const ri = find(i);
         const rj = find(j);
         if (ri !== rj) parent[rj] = ri;

@@ -27,6 +27,8 @@ export interface DiagnosticsOptions {
   maxChars?: number;
   /** Ring-buffer size. Default 50. */
   maxEntries?: number;
+  /** Rotate the JSONL file when it exceeds this size (default 2 MB). */
+  maxBytes?: number;
 }
 
 export interface CapturedExchange {
@@ -38,7 +40,8 @@ export interface CapturedExchange {
   body: string;
 }
 
-const DEFAULT_MAX_CHARS = 20000;
+const DEFAULT_MAX_CHARS = 8000;
+const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES = 50;
 const DEPTH_LIMIT = 6;
 const REDACTED = "<redacted>";
@@ -228,15 +231,16 @@ export function redactSecrets(value: unknown, depth = 0): unknown {
 }
 
 /**
- * Enabled unless TRIMEGISTO_CAPTURE_PAYLOADS is explicitly "0" / "false" / "off".
+ * OFF by default (capturing every provider prompt is expensive and invasive).
+ * Enabled only when TRIMEGISTO_CAPTURE_PAYLOADS is explicitly truthy.
  */
 export function diagnosticsEnabledFromEnv(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
   const raw = env ? env.TRIMEGISTO_CAPTURE_PAYLOADS : undefined;
-  if (raw === undefined || raw === null) return true;
+  if (raw === undefined || raw === null) return false;
   const value = String(raw).trim().toLowerCase();
-  return !(value === "0" || value === "false" || value === "off");
+  return value === "1" || value === "true" || value === "on" || value === "yes";
 }
 
 function defaultFilePath(): string {
@@ -249,6 +253,7 @@ export class ProviderDiagnostics {
   private readonly filePath: string;
   private readonly maxChars: number;
   private readonly maxEntries: number;
+  private readonly maxBytes: number;
   private readonly buffer: CapturedExchange[] = [];
 
   constructor(options: DiagnosticsOptions = {}) {
@@ -262,6 +267,10 @@ export class ProviderDiagnostics {
       typeof options.maxEntries === "number" && options.maxEntries >= 1
         ? Math.floor(options.maxEntries)
         : DEFAULT_MAX_ENTRIES;
+    this.maxBytes =
+      typeof options.maxBytes === "number" && options.maxBytes > 0
+        ? Math.floor(options.maxBytes)
+        : DEFAULT_MAX_BYTES;
   }
 
   get enabled(): boolean {
@@ -346,6 +355,14 @@ export class ProviderDiagnostics {
   private appendLine(exchange: CapturedExchange): void {
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+      // Bounded file: rotate/truncate rather than growing without limit.
+      try {
+        const st = fs.statSync(this.filePath);
+        if (st.size >= this.maxBytes) {
+          const rotated = `${this.filePath}.1`;
+          try { fs.renameSync(this.filePath, rotated); } catch { try { fs.truncateSync(this.filePath, 0); } catch { /* ignore */ } }
+        }
+      } catch { /* file does not exist yet */ }
       fs.appendFileSync(this.filePath, `${JSON.stringify(exchange)}\n`, "utf-8");
     } catch {
       // Diagnostics must never break the agent.

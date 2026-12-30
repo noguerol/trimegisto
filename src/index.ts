@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { formatTierStatusLine, formatDirectiveContent, formatSystemPolicyContent, formatUnavailableTiersMessage } from "./tier-status.ts";
 import { formatDelegationContract, formatCompactPolicyHint, analyzeDecomposability, formatDecomposabilityNote, totalSlots, formatCapacitySummary, type CapacitySlot } from "./delegation.ts";
-import { shouldRequireDelegation, isMutatingToolCall, formatDelegationGateReason, MAX_GATE_BLOCKS } from "./enforcement.ts";
+import { shouldRequireDelegation, isMutatingToolCall, isMutatingBashCommand, formatDelegationGateReason, MAX_GATE_BLOCKS } from "./enforcement.ts";
 import { fileURLToPath } from "node:url";
 
 import type { AgentTier, TrimegistoConfig, AgentLogEntry, AgentInstance, ReaperConfig } from "./types.ts";
@@ -20,6 +20,7 @@ import {
   clampWatchdogSeconds,
   WATCHDOG_DEFAULTS,
   migrateSavedCompaction,
+  migrateLegacyDefaults,
   effectiveCompactionThreshold,
   sanitizeLoopSupervisorConfig,
   applyGuardConfig,
@@ -60,7 +61,7 @@ import { saveConfig as persistConfig, loadConfig } from "./persistence.ts";
 import { REAPER_DEFAULTS } from "./types.ts";
 import { cleanupOldNotifications } from "./context-broker.ts";
 import { reconcileBatch, decideBatchSettle, distillConclusion } from "./reconcile.ts";
-import { runVerification, normalizeVerify, waveHasPendingVerification } from "./verify.ts";
+import { runVerification, normalizeVerify, waveHasPendingVerification, inferVerifyCommand } from "./verify.ts";
 import {
   initLedger, writeLedger, updateLedgerTask, setLedgerTaskAgent, writeLedgerNotes,
   pruneLedgers, DEFAULT_LEDGER_MAX_AGE_MS, type LedgerState,
@@ -77,6 +78,30 @@ import { formatTmgStatus } from "./branding.ts";
 import { ProgressLogBuffer } from "./progress-log.ts";
 import { shouldDriveDashboardRender } from "./tui-refresh.ts";
 import { displayTaskOf } from "./task-display.ts";
+import {
+  extractTargetIds,
+  extractWritePaths,
+  extractRepoPathFromTask,
+  inferTaskWritePaths,
+  extractBashWritePaths,
+  workspaceRootsForCommand,
+  findWorkspaceRoot,
+  cleanupWorkspaceForRestartedPid,
+  registerWorkspaceTask,
+  findWorkspaceDuplicate,
+  linkWorkspaceTaskAgent,
+  updateWorkspaceTask,
+  completeWorkspaceTask,
+  findReservationConflict,
+  reserveWorkspaceFiles,
+  releaseWorkspaceReservations,
+  renewWorkspaceLease,
+  getWorkspaceConflicts,
+  recordWorkspaceFileWrite,
+  listWorkspaceTasks,
+  getWorkspaceNotificationsDir,
+  type WorkspaceTask,
+} from "./workspace-registry.ts";
 
 // ── Configuration entry type ────────────────────────────
 const CONFIG_ENTRY = "trimegisto-config-v1";
@@ -93,12 +118,17 @@ function generateInstanceId(): string {
   return `pid-${process.pid}-${Date.now()}`;
 }
 
-/** Clean up orphaned instance directories from previous runs that are no longer alive */
+/**
+ * Clean up orphaned instance directories from previous runs. Keep recently
+ * dead instances (and their batches ledgers) as evidence for post-mortems;
+ * only prune directories older than 7 days.
+ */
 function cleanupOrphanedInstances(): void {
   const instancesDir = path.join(getAgentDir(), "trimegisto", "instances");
   let entries: fs.Dirent[];
   try { entries = fs.readdirSync(instancesDir, { withFileTypes: true }); } catch { return; }
 
+  const KEEP_MS = 7 * 24 * 60 * 60_000;
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const pidMatch = entry.name.match(/^pid-(\d+)-/);
@@ -108,7 +138,13 @@ function cleanupOrphanedInstances(): void {
     try {
       process.kill(pid, 0);
     } catch {
-      try { fs.rmSync(path.join(instancesDir, entry.name), { recursive: true, force: true }); } catch { /* ignore */ }
+      try {
+        const full = path.join(instancesDir, entry.name);
+        const st = fs.statSync(full);
+        if (Date.now() - st.mtimeMs > KEEP_MS) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch { /* ignore */ }
     }
   }
 }
@@ -127,39 +163,25 @@ function findSubagentExtensionPath(): string {
 
 // ── The Trimegisto tool (exposed to the main LLM) ────────
 const TierEnum = StringEnum(["active", "t1", "t2", "t3"] as const, {
-  description: "Tier. Default active. Use only enabled tiers.",
+  description: "Tier (default active).",
 });
 
 const LaneEnum = StringEnum(["open", "gated", "closed"] as const, {
-  description: "Blast radius: 'closed' = the tool refuses it and asks the user; 'gated' = wide but reversible; 'open' = contained (default).",
+  description: "Blast radius: open|gated|closed.",
 });
 
 const TrimegistoTaskItem = Type.Object({
   tier: Type.Optional(TierEnum),
-  task: Type.String({ description: "Task: one bounded unit, one input in, one output out." }),
-  cwd: Type.Optional(Type.String({ description: "Agent cwd" })),
-  needs: Type.Optional(Type.Array(Type.Number(), {
-    description: "1-based indices of tasks in THIS call whose output this one consumes; no edge = parallel.",
-  })),
-  why: Type.Optional(Type.String({
-    description: "One line: which part of the goal this task serves.",
-  })),
-  writes: Type.Optional(Type.Array(Type.String(), {
-    description: "Files this task writes; same-file writers are serialised.",
-  })),
+  task: Type.String({ description: "One bounded unit (input -> output)." }),
+  cwd: Type.Optional(Type.String({ description: "Override cwd." })),
+  needs: Type.Optional(Type.Array(Type.Number(), { description: "1-based deps in THIS call (waves)." })),
+  why: Type.Optional(Type.String({ description: "Need served." })),
+  writes: Type.Optional(Type.Array(Type.String(), { description: "Files written; same-file writers serialise." })),
   lane: Type.Optional(LaneEnum),
-  verify: Type.Optional(Type.String({
-    description: "Shell command that must exit 0; Trimegisto runs it AFTER the worker, so a wrong 'done' is VERIFY FAILED.",
-  })),
-  context: Type.Optional(StringEnum(["ledger", "fresh"] as const, {
-    description: "'ledger' (default) injects other agents' notes; 'fresh' gives an independent attempt.",
-  })),
-  diversity: Type.Optional(Type.Boolean({
-    description: "Parallel attempt (same question, different angle), exempt from merging; max 3 per batch.",
-  })),
-  sequential: Type.Optional(Type.Boolean({
-    description: "Run alone, awaited, on the ACTIVE/main model even if the tier is disabled or full.",
-  })),
+  verify: Type.Optional(Type.String({ description: "Exit-0 command run after worker." })),
+  context: Type.Optional(StringEnum(["ledger", "fresh"] as const, { description: "ledger notes | fresh twin." })),
+  diversity: Type.Optional(Type.Boolean({ description: "Twin attempt; no dedupe; max 3." })),
+  sequential: Type.Optional(Type.Boolean({ description: "Run alone, awaited, on ACTIVE." })),
 });
 
 export default function (pi: ExtensionAPI) {
@@ -265,7 +287,9 @@ export default function (pi: ExtensionAPI) {
   interface PendingBatch {
     id: string;
     startedAt: number;
-    deadlineAt: number;
+    /** Deadline starts at the first wave launch, not at batch creation. */
+    deadlineAt: number | null;
+    firstLaunchAt?: number;
     agentIds: string[];
     skipped: { task: string; tier: string; matchedTask: string; matchedTier?: string }[];
     results: Map<string, any>;
@@ -302,6 +326,17 @@ export default function (pi: ExtensionAPI) {
      */
     ledger: LedgerState | null;
     ledgerDir: string | null;
+    /** plan index -> workspace registry task id */
+    taskWsIds: Map<number, string>;
+    /** agentId -> workspace registry task id */
+    agentWsIds: Map<string, string>;
+    /** plan index -> existing duplicate that must not be launched */
+    rejectedNodes: Map<number, { existing: WorkspaceTask; reason: string }>;
+    /** current wave index whose nodes are being launched (partial launches reuse it) */
+    launchingWave: number;
+    /** pending verification deferred until the rest of the wave is terminal */
+    pendingVerifications: Map<string, { result: any; command: string; cwd: string }>;
+    verifyRunning: boolean;
   }
   const pendingBatches: PendingBatch[] = [];
   let batchSeq = 0;
@@ -311,6 +346,29 @@ export default function (pi: ExtensionAPI) {
     const raw = Number(process.env.TRIMEGISTO_BATCH_DEADLINE_MS);
     return Number.isFinite(raw) && raw > 0 ? Math.max(60_000, raw) : 30 * 60_000;
   })();
+  function batchDeadlineReached(batch: PendingBatch): boolean {
+    if (batch.firstLaunchAt === undefined) return false; // queued batches never expire before launching
+    return Date.now() >= batch.firstLaunchAt + BATCH_DEADLINE_MS;
+  }
+  function wsStatusOfResult(result: any): "done" | "verify_failed" | "error" | "killed" {
+    if (result?.status === "done") {
+      if (result?.verification && result.verification.ran === true && result.verification.passed !== true) return "verify_failed";
+      return "done";
+    }
+    if (result?.status === "killed") return "killed";
+    return "error";
+  }
+  function recordWorkspaceResult(batch: PendingBatch, result: any): void {
+    const wsId = batch.agentWsIds.get(result.agentId);
+    if (!wsId) return;
+    try {
+      completeWorkspaceTask(batch.cwd, wsId, wsStatusOfResult(result), {
+        agentId: result.agentId,
+        verdict: distillConclusion(toRecon(result), 240),
+        verifyFailed: result?.verification?.ran === true && result.verification.passed !== true,
+      });
+    } catch { /* registry must never break a batch */ }
+  }
 
   /** Normalize an AgentResult or an AgentInstance into the reconciler shape. */
   function toRecon(a: any): any {
@@ -355,11 +413,41 @@ export default function (pi: ExtensionAPI) {
     batch.settled = true;
     try {
 
+    // Deadline/halt/cancel: do not abandon live workers silently. Terminate
+    // them so they stop consuming slots/model, and keep whatever output they
+    // already produced in the reconciliation below.
+    for (const id of batch.agentIds) {
+      const live = getAgent(id);
+      if (live && (live.status === "running" || live.status === "waiting")) {
+        try { killAgent(id); } catch { /* ignore */ }
+        live.stopReason = `batch_settled:${reason}`;
+      }
+    }
+
+    // Rescue a result whose verification was still queued when the batch
+    // settled: do not discard the worker's output.
+    for (const [id, item] of batch.pendingVerifications) {
+      if (!batch.results.has(id)) batch.results.set(id, item.result);
+      batch.verifyByAgent.delete(id);
+    }
+    batch.pendingVerifications.clear();
+
     const results = batch.agentIds.map((id) => {
       const captured = batch.results.get(id);
       if (captured) return toRecon(captured);
       const live = getAgent(id);
-      if (live) { touchAgent(id); return toRecon(live); }
+      if (live) {
+        touchAgent(id);
+        const rec = toRecon(live);
+        if (rec.status === "running" || rec.status === "waiting") {
+          rec.status = "error";
+          rec.stopReason = `batch_settled:${reason}`;
+          rec.stderr = rec.stderr || "batch settled before this agent reported a result";
+        } else if (rec.status === "killed" && (!rec.stopReason || rec.stopReason === "killed")) {
+          rec.stopReason = `batch_settled:${reason}`;
+        }
+        return rec;
+      }
       return {
         agentId: id,
         tier: "?",
@@ -375,10 +463,17 @@ export default function (pi: ExtensionAPI) {
 
     // Nodes the scheduler never got to launch (deadline, halt, capacity) must
     // appear in the conclusion as incomplete instead of vanishing silently.
+    // Finalize both the ledger and the workspace registry so no stale
+    // pending/running entries survive the batch.
     for (const wave of batch.waves) {
       for (const node of wave) {
         if (batch.launched.has(node.index)) continue;
         const spec = batch.taskByIndex.get(node.index);
+        const wsId = batch.taskWsIds.get(node.index);
+        if (wsId) {
+          try { completeWorkspaceTask(batch.cwd, wsId, "error", { verdict: "not launched (batch stopped before this wave)" }); } catch { /* ignore */ }
+        }
+        ledgerMark(batch, { index: node.index }, { status: "error", verdict: "not launched (the batch stopped before this wave)" });
         results.push({
           agentId: `#${node.index}`,
           tier: spec?.tier ?? "?",
@@ -391,6 +486,25 @@ export default function (pi: ExtensionAPI) {
           usage: { turns: 0, input: 0, output: 0, cost: 0 },
         });
       }
+    }
+
+    // Finalize the workspace registry for every launched agent and release
+    // reservations even when the result was never recorded.
+    for (const id of batch.agentIds) {
+      const wsId = batch.agentWsIds.get(id);
+      if (!wsId) continue;
+      const captured = batch.results.get(id);
+      if (captured) {
+        recordWorkspaceResult(batch, captured);
+      } else {
+        try { completeWorkspaceTask(batch.cwd, wsId, "killed", { agentId: id, verdict: "no result before batch settled" }); } catch { /* ignore */ }
+        ledgerMark(batch, { agentId: id }, { status: "error", verdict: "no result before batch settled" });
+      }
+    }
+    // Release any reservation owned by tasks of this batch (launchers may have
+    // reserved before linking an agent id).
+    for (const wsId of batch.taskWsIds.values()) {
+      try { releaseWorkspaceReservations(batch.cwd, { taskId: wsId }); } catch { /* ignore */ }
     }
 
     let markdown: string;
@@ -420,6 +534,31 @@ export default function (pi: ExtensionAPI) {
       lines.push("", `**Trimegisto conclusion:** ${done}/${results.length} agents completed.`);
       markdown = lines.join("\n");
     }
+
+    // Surface contradictions / overwrite races recorded in the shared
+    // workspace registry for this batch's tasks.
+    try {
+      const wsIds = [...new Set([...batch.taskWsIds.values(), ...batch.agentWsIds.values()])];
+      const rawConflicts = getWorkspaceConflicts(batch.cwd, wsIds);
+      // Drop legacy/noise conflict entries: existing directories and repeated
+      // pairs on the same pseudo-path are not real file overwrites.
+      const seenConflict = new Set<string>();
+      const conflicts = rawConflicts.filter(c => {
+        if (c.type === "file") {
+          try { if (fs.statSync(c.key).isDirectory()) return false; } catch { /* ignore */ }
+        }
+        const pair = `${c.type}|${c.key}|${[c.a.agentId || c.a.taskId, c.b.agentId || c.b.taskId].sort().join("~")}`;
+        if (seenConflict.has(pair)) return false;
+        seenConflict.add(pair);
+        return true;
+      });
+      if (conflicts.length > 0) {
+        markdown += `\n### ⚠️ Conflictos detectados en el workspace (${conflicts.length})\n\n`;
+        for (const c of conflicts.slice(-20)) {
+          markdown += `- **${c.type}** \`${c.key}\`: ${c.a.agentId || c.a.taskId} (${c.a.value}) ≠ ${c.b.agentId || c.b.taskId} (${c.b.value})\n`;
+        }
+      }
+    } catch { /* registry must never break reconciliation */ }
 
     // ── Ledger finalization (best-effort): snapshot the published notes and
     // point the coordinator at the recorded plan/tasks. The ledger is a RECORD;
@@ -499,7 +638,7 @@ export default function (pi: ExtensionAPI) {
     // must carry the verify outcome before the next wave (or the conclusion)
     // can see it. `notifyStateChange` fires before `resolve`, so without this
     // gate the batch would settle on the worker's own unverified `done`.
-    if (waveHasPendingVerification(batch.waveAgentIds, batch.verifyByAgent)) return false;
+    if (batch.pendingVerifications.size > 0 || waveHasPendingVerification(batch.waveAgentIds, batch.verifyByAgent)) return false;
     const statuses: Record<string, string | undefined> = {};
     for (const id of batch.waveAgentIds) statuses[id] = getAgent(id)?.status;
     // Single source of truth for "terminal": the tested pure decision helper.
@@ -512,71 +651,143 @@ export default function (pi: ExtensionAPI) {
     ).settle;
   }
 
+  /** Wave agents terminal ignoring deferred verification (to trigger the verifier). */
+  function waveAgentsTerminalIgnoringVerify(batch: PendingBatch): boolean {
+    if (batch.waveAgentIds.length === 0) return true;
+    const statuses: Record<string, string | undefined> = {};
+    for (const id of batch.waveAgentIds) statuses[id] = getAgent(id)?.status;
+    return batch.waveAgentIds.every((id) => {
+      if (batch.results.has(id)) return true;
+      const st = String(statuses[id] ?? "").toLowerCase();
+      return st === "done" || st === "error" || st === "killed";
+    });
+  }
+
+  /** Run deferred verifications sequentially once the whole wave is quiet. */
+  async function runPendingVerifications(batch: PendingBatch): Promise<void> {
+    if (batch.verifyRunning || batch.pendingVerifications.size === 0) return;
+    batch.verifyRunning = true;
+    try {
+      // Snapshot: new results may arrive while a command runs.
+      for (const [agentId, item] of [...batch.pendingVerifications.entries()]) {
+        if (batch.settled) break;
+        batch.pendingVerifications.delete(agentId);
+        const verification = await runVerification({ command: item.command }, item.cwd).catch((err: any) => ({
+          command: item.command, ran: false, passed: false, exitCode: null, signal: null,
+          timedOut: false, durationMs: 0, output: "", error: String(err?.message ?? err),
+        }));
+        batch.verifyByAgent.delete(agentId);
+        recordResult(batch, { ...item.result, verification });
+      }
+    } finally {
+      batch.verifyRunning = false;
+    }
+    if (!batch.settled) {
+      try { advanceBatch(batch); } catch { /* ignore */ }
+    }
+  }
+
+  /** Record a synthetic refused node (deduplicated / file conflict / no model). */
+  function refuseNode(
+    batch: PendingBatch,
+    node: PlanNode,
+    opts: { tier: AgentTier; taskText: string; status?: string; stopReason: string; message: string },
+  ): void {
+    const agentId = `err-${opts.tier}-${batch.agentIds.length + 1}`;
+    batch.agentIds.push(agentId);
+    batch.waveAgentIds.push(agentId);
+    batch.launched.add(node.index);
+    const wsId = batch.taskWsIds.get(node.index);
+    if (wsId) {
+      try { completeWorkspaceTask(batch.cwd, wsId, "error", { verdict: opts.message }); } catch { /* ignore */ }
+      try { releaseWorkspaceReservations(batch.cwd, { taskId: wsId }); } catch { /* ignore */ }
+    }
+    ledgerMark(batch, { index: node.index }, { status: "error", verdict: opts.message });
+    batch.results.set(agentId, {
+      agentId,
+      tier: opts.tier,
+      task: opts.taskText,
+      status: opts.status || "error",
+      output: "",
+      finalOutput: "",
+      stderr: opts.message,
+      stopReason: opts.stopReason,
+      usage: zeroUsage(),
+    });
+    batch.taskDetails.push({ agentId, tier: opts.tier, task: opts.taskText, status: "error", wave: node.wave, needs: node.needs });
+  }
+
   /**
-   * Launch one wave. Returns false (without launching anything) when the tier
-   * capacity is not available yet, so the caller can retry on the next sweep
-   * instead of half-launching or failing the batch.
+   * Launch as many nodes of a wave as capacity and reservations allow.
+   * Partial launches are allowed: nodes that do not fit stay unlaunched and
+   * are retried on the next sweep (FIFO fairness comes from pendingBatches
+   * order). Returns true only when every node of the wave has been launched
+   * or refused; false defers the remainder without advancing the wave counter.
    */
-  function launchWave(batch: PendingBatch, wave: PlanNode[]): boolean {
+  function launchWave(batch: PendingBatch, wave: PlanNode[], waveIndex: number): boolean {
     if (!wave || wave.length === 0) return true;
-
-    // Pre-check capacity for the WHOLE wave: never half-launch a wave.
-    const projected: Record<string, number> = { active: 0, t1: 0, t2: 0, t3: 0 };
-    for (const node of wave) {
-      // A sequential node is a single awaited spawn: the enabled/capacity
-      // gates do not apply to it (its own doLaunch path enforces its rules).
-      if (node.sequential === true) continue;
-      const tier = (batch.taskByIndex.get(node.index)?.tier as AgentTier) || "active";
-      if (tierHasModel(tier)) projected[tier] = (projected[tier] || 0) + 1;
+    if (batch.launchingWave !== waveIndex) {
+      batch.waveAgentIds = [];
+      batch.launchingWave = waveIndex;
     }
-    const counts = getAgentCounts();
-    for (const tier of ["active", "t1", "t2", "t3"] as const) {
-      const n = projected[tier] || 0;
-      if (n === 0) continue;
-      // Keep the swarm guard's spawn-depth check in the loop (it used to live in
-      // the pre-flight capacity check that the wave scheduler replaced).
-      if (!canSpawnPooled(tier, config[tier], config.redundantAgents, undefined, spawnModelOverride(tier))) return false;
-      const inFlight = counts[tier].running + counts[tier].waiting;
-      if (inFlight + n > tierCapacity(tier)) return false;
-    }
+    let allDone = true;
 
-    batch.waveAgentIds = [];
     for (const node of wave) {
-      // Defense in depth: one node index must never spawn twice. Today this is
-      // guaranteed by `currentWave` monotonicity, but that guarantee is emergent;
-      // making it local means a future refactor cannot silently double-spawn.
       if (batch.launched.has(node.index)) {
-        // Already launched: keep it inside this wave's terminality set so
-        // waveFinished still covers the whole wave.
         const known = batch.nodeAgent.get(node.index);
-        if (known) batch.waveAgentIds.push(known);
+        if (known && !batch.waveAgentIds.includes(known)) batch.waveAgentIds.push(known);
         continue;
       }
       const spec = batch.taskByIndex.get(node.index);
       const sequential = node.sequential === true;
       const tier: AgentTier = sequential ? "active" : (spec?.tier as AgentTier) || "active";
       const taskText = spec?.task ?? node.task;
-      const syntheticId = `#${node.index}-${node.task.slice(0, 24)}`;
+      const nodeCwd = spec?.cwd || batch.cwd;
 
-      if (!tierHasModel(tier) && !sequential) {
-        const agentId = `err-${tier}-${batch.agentIds.length + 1}`;
-        batch.agentIds.push(agentId);
-        batch.waveAgentIds.push(agentId);
-        batch.launched.add(node.index);
-        ledgerMark(batch, { index: node.index }, { status: "error", verdict: `no model configured for ${tier}` });
-        batch.results.set(agentId, {
-          agentId,
-          tier,
-          task: taskText,
-          status: "error",
-          output: "",
-          finalOutput: "",
-          stderr: `No model configured for ${formatTierLabel(tier)}.`,
-          stopReason: "no_model",
-          usage: zeroUsage(),
-        });
-        batch.taskDetails.push({ agentId, tier, task: taskText, status: "error", wave: node.wave, needs: node.needs });
+      // Cross-process duplicate check at launch time (the batch may have
+      // queued minutes ago, or another session may have taken the target).
+      const ownWsId = batch.taskWsIds.get(node.index);
+      const rejected = batch.rejectedNodes.get(node.index);
+      if (rejected) {
+        refuseNode(batch, node, { tier, taskText, stopReason: "deduplicated", message: `⏭ Skipped: duplicate of ${rejected.existing.agentId || rejected.existing.id} (${rejected.reason})` });
         continue;
+      }
+      if (config.dedupeTasks) {
+        const dup = findWorkspaceDuplicate(batch.cwd, { task: taskText, writes: spec?.writes, cwd: nodeCwd, excludeTaskId: ownWsId });
+        if (dup) {
+          refuseNode(batch, node, { tier, taskText, stopReason: "deduplicated", message: `⏭ Skipped: duplicate of ${dup.existing.agentId || dup.existing.id} (${dup.reason}) — "${dup.existing.task.slice(0, 120)}"` });
+          continue;
+        }
+      }
+
+      // Per-node capacity: launch what fits instead of refusing the whole wave.
+      if (!sequential) {
+        if (!tierHasModel(tier)) {
+          refuseNode(batch, node, { tier, taskText, stopReason: "no_model", message: `No model configured for ${formatTierLabel(tier)}.` });
+          continue;
+        }
+        if (!canSpawnPooled(tier, config[tier], config.redundantAgents, undefined, spawnModelOverride(tier))) { allDone = false; continue; }
+        const counts = getAgentCounts();
+        const inFlight = counts[tier].running + counts[tier].waiting;
+        if (inFlight + 1 > tierCapacity(tier)) { allDone = false; continue; }
+      }
+
+      // File ownership: never launch two writers on the same path across
+      // batches/sessions. A conflict refuses the node with a clear reason so
+      // the coordinator can schedule it after the holder finishes.
+      const writes: string[] = Array.isArray(spec?.writes) ? spec.writes.map(String) : [];
+      if (ownWsId && writes.length > 0) {
+        const conflict = findReservationConflict(batch.cwd, writes, { taskId: ownWsId, cwd: nodeCwd });
+        if (conflict) {
+          refuseNode(batch, node, { tier, taskText, stopReason: "file_reserved", message: `⛔ File reserved: ${conflict.path} by ${conflict.reservation.agentId || conflict.reservation.taskId}` });
+          continue;
+        }
+        const reserved = reserveWorkspaceFiles(batch.cwd, { taskId: ownWsId, files: writes, cwd: nodeCwd });
+        if (!reserved.ok) {
+          const c = reserved.conflict!;
+          refuseNode(batch, node, { tier, taskText, stopReason: "file_reserved", message: `⛔ File reserved: ${c.path} by ${c.reservation.agentId || c.reservation.taskId}` });
+          continue;
+        }
       }
 
       let taskModelOverride = spawnModelOverride(tier);
@@ -590,29 +801,32 @@ export default function (pi: ExtensionAPI) {
       const launchTaskText = upstream ? `${upstream}${taskText}` : taskText;
 
       try {
-        // Register the ORIGINAL task text (not the upstream preamble) so the
-        // cross-call dedup registry keeps comparing like with like.
         if (config.dedupeTasks) registerTask(tier, taskText);
         let agent: AgentInstance;
         if (sequential) {
-          // Sequential active: doLaunch forces the active tier and bypasses
-          // the enabled/capacity gates for this single awaited spawn (the
-          // model-health breaker is still enforced inside it).
-          const launched = doLaunch("active", launchTaskText, spec?.cwd || batch.cwd, undefined, true, spec?.context === "fresh");
-          if ("status" in launched && launched.status === "error") {
-            throw new Error(launched.stderr);
-          }
+          const launched = doLaunch("active", launchTaskText, nodeCwd, undefined, true, spec?.context === "fresh");
+          if ("status" in launched && launched.status === "error") throw new Error(launched.stderr);
           agent = launched;
         } else {
-          agent = launchAgent(tier, launchTaskText, config[tier], spec?.cwd || batch.cwd, undefined, taskModelOverride, config.redundantAgents, spec?.context === "fresh");
+          agent = launchAgent(tier, launchTaskText, config[tier], nodeCwd, undefined, taskModelOverride, config.redundantAgents, spec?.context === "fresh", ownWsId);
         }
-        // The process got `launchTaskText` (with the upstream preamble); every
-        // human-facing render must use the original task instead.
         agent.displayTask = taskText;
+        if (batch.firstLaunchAt === undefined) {
+          batch.firstLaunchAt = Date.now();
+          batch.deadlineAt = batch.firstLaunchAt + BATCH_DEADLINE_MS;
+        }
         batch.agentIds.push(agent.id);
         batch.waveAgentIds.push(agent.id);
         batch.nodeAgent.set(node.index, agent.id);
         batch.launched.add(node.index);
+        if (ownWsId) {
+          batch.agentWsIds.set(agent.id, ownWsId);
+          try { linkWorkspaceTaskAgent(batch.cwd, ownWsId, agent.id, process.pid); } catch { /* ignore */ }
+          // attach the agent id to the reservations acquired before spawn
+          if (writes.length > 0) {
+            try { reserveWorkspaceFiles(batch.cwd, { taskId: ownWsId, agentId: agent.id, files: writes, cwd: nodeCwd }); } catch { /* ignore */ }
+          }
+        }
         setLedgerTaskAgent(batch.ledger, node.index, agent.id);
         ledgerMark(batch, { index: node.index }, { status: "running" });
         batch.taskDetails.push({
@@ -623,47 +837,34 @@ export default function (pi: ExtensionAPI) {
           wave: node.wave,
           needs: node.needs,
         });
-        // Hand the ORIGINAL task text to the result collector. The launched text
-        // carries the upstream preamble, and using it downstream breaks two
-        // things: `forgetTask(result.task)` no longer matches the string that
-        // `registerTask` stored (so a legitimate retry is blocked as a duplicate
-        // for the whole 5-minute window), and the reconciliation would print the
-        // injected preamble in the task column.
-        // ── Per-task verification (opt-in) ──────────────────────────────
-        // The EXTENSION, not the worker, runs the caller-supplied command, so a
-        // confidently-wrong worker cannot report `done` and be believed. The id
-        // is registered as verify-pending BEFORE resolve: `notifyStateChange`
-        // fires synchronously before `resolve`, and `waveFinished` refuses to
-        // settle a wave while this map holds one of its agents.
         const verifyCommand = normalizeVerify(spec?.verify)?.command;
         if (verifyCommand) batch.verifyByAgent.set(agent.id, verifyCommand);
         agent.resolve = (result) => {
           if (!verifyCommand) { recordResult(batch, { ...result, task: taskText }); return; }
-          const settle = (verification: any): void => {
+          if (result.status !== "done") {
             batch.verifyByAgent.delete(result.agentId);
-            recordResult(batch, { ...result, task: taskText, verification });
-          };
-          // Only a worker that itself succeeded is worth verifying. A failed or
-          // killed worker keeps its own verdict; the gate is cleared so the wave
-          // can settle.
-          if (result.status !== "done") { settle(undefined); return; }
-          // `runVerification` never rejects; the second handler is belt-and-braces
-          // so a bug in it can never leave the wave gate stuck forever.
-          void runVerification({ command: verifyCommand }, spec?.cwd || batch.cwd).then(settle, (err: any) =>
-            settle({
-              command: verifyCommand, ran: false, passed: false, exitCode: null, signal: null,
-              timedOut: false, durationMs: 0, output: "", error: String(err?.message ?? err),
-            }),
-          );
+            recordResult(batch, { ...result, task: taskText });
+            return;
+          }
+          // Defer verification until the whole wave is terminal so a parallel
+          // writer cannot corrupt the check (build.py race) and vice versa.
+          batch.pendingVerifications.set(result.agentId, {
+            result: { ...result, task: taskText },
+            command: verifyCommand,
+            cwd: nodeCwd,
+          });
+          try { advanceBatch(batch); } catch { /* ignore */ }
         };
       } catch (err: any) {
-        const agentId = syntheticId;
-        // The task was registered just before launchAgent; a launch failure must
-        // unregister it or the next legitimate retry is rejected as a duplicate.
+        const agentId = `#${node.index}-${node.task.slice(0, 24)}`;
         if (config.dedupeTasks) forgetTask(taskText);
         batch.agentIds.push(agentId);
         batch.waveAgentIds.push(agentId);
         batch.launched.add(node.index);
+        if (ownWsId) {
+          try { completeWorkspaceTask(batch.cwd, ownWsId, "error", { verdict: `launch failed: ${err?.message || String(err)}` }); } catch { /* ignore */ }
+          try { releaseWorkspaceReservations(batch.cwd, { taskId: ownWsId }); } catch { /* ignore */ }
+        }
         ledgerMark(batch, { index: node.index }, { status: "error", verdict: `launch failed: ${err?.message || String(err)}` });
         batch.results.set(agentId, {
           agentId,
@@ -679,26 +880,33 @@ export default function (pi: ExtensionAPI) {
         batch.taskDetails.push({ agentId, tier, task: taskText, status: "error", wave: node.wave, needs: node.needs });
       }
     }
-    return true;
+    return allDone;
   }
 
   function recordResult(batch: PendingBatch, result: any): void {
-    if (batch.settled) return;
-    // Allow a legitimate retry if the accepted spawn failed outright
+    // Late results after a batch settled are rescued into the ledger and the
+    // workspace registry (instead of being thrown away) but no new scheduling
+    // or second reconciliation is attempted.
     if (result.status === "error" || result.status === "killed") forgetTask(result.task);
+    const ledgerStatus = result.status === "done" && result.verification?.ran === true && result.verification.passed !== true
+      ? "error"
+      : result.status;
+    if (batch.settled) {
+      try { recordWorkspaceResult(batch, result); } catch { /* ignore */ }
+      ledgerMark(batch, { agentId: result.agentId }, {
+        status: ledgerStatus,
+        verification: result.verification,
+        verdict: distillConclusion(toRecon(result), 240),
+      });
+      return;
+    }
     batch.results.set(result.agentId, result);
-    // Mirror the settled task into the on-disk ledger (status, verify verdict,
-    // bounded conclusion). Best-effort by construction.
+    try { recordWorkspaceResult(batch, result); } catch { /* ignore */ }
     ledgerMark(batch, { agentId: result.agentId }, {
-      status: result.status,
+      status: ledgerStatus,
       verification: result.verification,
       verdict: distillConclusion(toRecon(result), 240),
     });
-    // This runs inside agent-manager's child-process close callback
-    // (`instance.resolve?.(buildResult())`), which has NO handler of its own: an
-    // exception here would propagate into pi's process exit path and can take the
-    // host down. No scheduling bookkeeping is worth crashing pi for — report it
-    // and let the deadline sweep settle the batch.
     try {
       advanceBatch(batch);
     } catch (err: any) {
@@ -708,21 +916,16 @@ export default function (pi: ExtensionAPI) {
 
   /**
    * Drive a batch across its waves and settle it exactly once at the end.
-   *
-   * The loop, the "one wave at a time" rule and the RE-ENTRANCY guard live in
-   * `src/wave-scheduler.ts` (tested directly by `test-wave-scheduler.ts`); this
-   * adapter only injects the batch's facts and effects. Re-entrancy is real:
-   * `launchAgent` calls `notifyStateChange()` synchronously while registering the
-   * agent, which drives the state-change callback back through `sweepBatches`
-   * before `currentWave` has advanced.
    */
   function advanceBatch(batch: PendingBatch): void {
+    // Deferred verification runs only when every agent of the wave is done.
+    if (!batch.settled && batch.pendingVerifications.size > 0 && !batch.verifyRunning && waveAgentsTerminalIgnoringVerify(batch)) {
+      void runPendingVerifications(batch);
+    }
     advanceWaves(batch, {
       waveCount: batch.waves.length,
       isCurrentWaveTerminal: (currentWave) => (currentWave < 0 ? true : waveFinished(batch)),
       isStopped: () => batch.waveAgentIds.some((id) => {
-        // Read the LIVE agent state too: a kill without a close event never
-        // produces a captured result.
         const r = batch.results.get(id);
         const live = getAgent(id);
         const status = r?.status ?? live?.status;
@@ -731,8 +934,8 @@ export default function (pi: ExtensionAPI) {
       }),
       isHalted: () => isHalted(),
       isEnabled: () => config.enabled,
-      isDeadlineReached: () => Date.now() >= batch.deadlineAt,
-      launchWave: (waveIndex) => launchWave(batch, batch.waves[waveIndex]),
+      isDeadlineReached: () => batchDeadlineReached(batch),
+      launchWave: (waveIndex) => launchWave(batch, batch.waves[waveIndex], waveIndex),
       settle: (reason) => settleBatch(batch, reason),
     });
   }
@@ -754,6 +957,19 @@ export default function (pi: ExtensionAPI) {
   const batchSweepInterval = setInterval(() => {
     if (disposed) return;
     try { sweepBatches(); } catch { /* never crash the session on a sweep */ }
+    // Heartbeat: keep the workspace lease alive for running batch tasks so a
+    // long local-model task is never considered stale by another session.
+    for (const b of pendingBatches) {
+      if (b.settled) continue;
+      try {
+        for (const wsId of b.taskWsIds.values()) renewWorkspaceLease(b.cwd, { taskId: wsId }, 10 * 60_000);
+      } catch { /* ignore */ }
+    }
+    for (const a of getAgents().values()) {
+      if ((a.status === "running" || a.status === "waiting") && a.workspaceTaskId && a.cwd) {
+        try { renewWorkspaceLease(a.cwd, { taskId: a.workspaceTaskId }, 10 * 60_000); } catch { /* ignore */ }
+      }
+    }
     try {
       const reaped = reapFinishedAgents((a) => batchReferencesAgent(a.id));
       if (reaped.length > 0) {
@@ -771,7 +987,17 @@ export default function (pi: ExtensionAPI) {
    * pending batch.
    */
   function batchReferencesAgent(agentId: string): boolean {
-    return pendingBatches.some((b) => !b.settled && b.agentIds.includes(agentId));
+    return pendingBatches.some((b) => {
+      if (b.settled) return false;
+      if (!b.agentIds.includes(agentId)) return false;
+      // Once the result is captured the batch keeps the result object, not
+      // the live agent: let the reaper free finished agents immediately
+      // instead of retaining them until the whole (possibly long) batch ends.
+      if (b.results.has(agentId)) return false;
+      const live = getAgent(agentId);
+      if (!live) return false;
+      return live.status === "running" || live.status === "waiting";
+    });
   }
 
   // ── Model health (circuit breaker) ─────────────────────
@@ -1097,6 +1323,17 @@ export default function (pi: ExtensionAPI) {
   }, 500);
 
   // ── Tool availability (so the coordinator knows what it can spawn) ──
+  /** Expose trimegisto_spawn to workers only when nesting is explicitly
+   *  allowed (maxSpawnDepth > 1); otherwise workers must execute directly. */
+  function syncSpawnToolAvailability(): void {
+    const allowSpawn = Number(config.loopSupervisor?.maxSpawnDepth ?? 1) > 1;
+    for (const tier of ["active", "t1", "t2", "t3"] as const) {
+      const tools = Array.isArray(config[tier].tools) ? config[tier].tools : [];
+      const without = tools.filter(t => t !== "trimegisto_spawn");
+      config[tier].tools = allowSpawn ? [...without, "trimegisto_spawn"] : without;
+    }
+  }
+
   function tierAvailable(tier: string): boolean {
     if (tier === "active") {
       // pi always has an active model (the one in use), so this tier is
@@ -1160,15 +1397,15 @@ export default function (pi: ExtensionAPI) {
  * ONE source of truth for the coordinator rules, reused by the tool description
  * and by the per-turn policy so the same instruction is not stored twice.
  */
-const RULE_DISJOINT = "Subtasks must be DISJOINT: never two agents on the same file or question.";
-const RULE_SCOUTS = "Redundant scouts (same task, different angle) only when you need verification/consensus.";
-const RULE_VERIFY = "Attach `verify` (a shell command that must exit 0) to any task whose success is checkable: Trimegisto runs it AFTER the worker, so a wrong `done` is reported as VERIFY FAILED. The worker never runs it.";
-const RULE_FRESH = "For a risky/anchored plan, spawn a `diversity:true` twin with `context:\"fresh\"` (no shared notes) to get an independent attempt to compare against.";
-const RULE_GRAPH = "Pass `goal`; per task: `why` (need it serves), `needs:[i]` ONLY for real data deps (those run in waves), `writes` for known files (same-file writers are serialised).";
-const RULE_ONENEED = "A task that cannot name the need it serves, or that duplicates another task's inputs and answer, should not be spawned.";
-const RULE_SERIAL = "Mechanical steps (parse, count, rename, format, diff) go in bash, not a model. Irreversible work (delete, deploy, publish, migrate, production data, credentials) is refused: ask the user.";
-const RULE_SETTLE = "Trimegisto delivers ONE reconciliation when the batch settles: use it for the unified final answer; do not re-spawn or answer early.";
-const RULE_NOWAIT = "Never sleep/poll waiting for agents; `trimegisto_harvest` only for an explicit snapshot.";
+const RULE_DISJOINT = "Subtasks DISJOINT: never two agents on the same file/question.";
+const RULE_SCOUTS = "Redundant scouts only for verification/consensus.";
+const RULE_VERIFY = "`verify`: shell cmd (exit 0) run after worker; worker never runs it.";
+const RULE_FRESH = "`diversity:true`+`context:\"fresh\"`: independent twin for risky plans.";
+const RULE_GRAPH = "`goal`; per task `why`, `needs:[i]` real deps, `writes` known files.";
+const RULE_ONENEED = "Do not spawn tasks duplicating another's inputs/answer.";
+const RULE_SERIAL = "Mechanical steps -> bash. Irreversible (delete/deploy/migrate/prod/credentials) -> ask user.";
+const RULE_SETTLE = "ONE reconciliation at settle: use it; never re-spawn/poll.";
+const RULE_NOWAIT = "Never sleep/wait; `trimegisto_harvest` = explicit snapshot.";
 
 /**
  * The rule set the coordinator is taught, in the order it should read it.
@@ -1191,16 +1428,15 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
 
   function buildToolDescription(): string {
     return [
-      "Launch parallel Trimegisto sub-agents.",
-      "Delegate by default: for a request that splits into 2+ disjoint units, send one `trimegisto` batch first; work solo only for a provably atomic request (one question, one small single-file change, one non-parallel command).",
-      "Assign DISJOINT subtasks; redundant scouts only for verification/consensus.",
-      "Per task: `why` (need served), `needs:[i]` real deps, `writes` known files; `verify` for checkable output; `diversity:true`+`context:\"fresh\"` for an independent twin. Deliver ONE reconciliation; never re-spawn or poll.",
+      "Launch parallel sub-agents.",
+      "Delegate by default: one batch for any splitting request; fill ENABLED slots. Solo only if atomic.",
+      "Disjoint tasks; `writes` serialises same-file writers; `verify` runs after worker.",
       "Tiers now:",
       tierStatusLine("active", { includePaused: false }),
       tierStatusLine("t1", { includePaused: false }),
       tierStatusLine("t2", { includePaused: false }),
       tierStatusLine("t3", { includePaused: false }),
-      "IDs: t0a,t1a,t2b,t3c. Roles: active=t0 mass worker; t3 mechanical; t2 reasoning; t1 planning only. Spawn only ✓ ENABLED tiers.",
+      "IDs: t0a,t1a,t2b,t3c. Roles: active=t0; t3 mechanical; t2 reasoning; t1 planning only. Spawn only ✓ ENABLED.",
     ].join("\n");
   }
   // ── Register the main Trimegisto tool ──────────────────
@@ -1212,12 +1448,10 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
     promptSnippet: "Delegate by default: one batch for any request that splits; fill every ENABLED slot; never poll to wait.",
     parameters: Type.Object({
       tasks: Type.Array(TrimegistoTaskItem, {
-        description: "Tasks (max 8). No `needs` edge = runs in parallel; declared deps run in waves.",
+        description: "Tasks (max 32; auto waves).",
       }),
-      goal: Type.Optional(Type.String({
-        description: "Overall objective of the batch; the plan gate checks every task serves it.",
-      })),
-      cwd: Type.Optional(Type.String({ description: "Shared cwd" })),
+      goal: Type.Optional(Type.String({ description: "Batch goal." })),
+      cwd: Type.Optional(Type.String({ description: "Shared cwd." })),
     }),
 
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -1240,14 +1474,21 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
         };
       }
 
-      if (params.tasks.length > 8) {
+      if (params.tasks.length > 32) {
         return {
-          content: [{ type: "text", text: "Too many tasks (max 8)." }],
+          content: [{ type: "text", text: "Too many tasks (max 32). Split into two trimegisto calls." }],
           details: { tasks: [] },
         };
       }
 
-      const cwd = params.cwd || ctx.cwd;
+      const rawCwd = params.cwd || ctx.cwd;
+      // Tasks often name their repo explicitly ("repo /path/..."). Start
+      // agents and resolve workspace/writes there instead of the parent cwd,
+      // which keeps reservations and relative paths in the right repository.
+      const repoHint = params.tasks
+        .map((t: any) => typeof t?.task === "string" ? extractRepoPathFromTask(t.task) : undefined)
+        .find(Boolean);
+      const cwd = params.cwd || repoHint || rawCwd;
 
       // Normalize: tier defaults to "active" (same model as the main session)
       for (const t of params.tasks) {
@@ -1284,6 +1525,11 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
         // awaited verdict (e.g. adversarial QA re-checking recently spawned
         // work), so it must not be skipped as a near-duplicate of that work.
         if (config.dedupeTasks && t.diversity !== true && t.sequential !== true) {
+          const wsDup = findWorkspaceDuplicate(cwd, { task: t.task, writes: t.writes, cwd });
+          if (wsDup) {
+            skippedTasks.push({ task: t.task, tier: t.tier, matchedTask: wsDup.existing.task, matchedTier: wsDup.existing.tier });
+            return;
+          }
           const dup = isDuplicateTask(t.task);
           if (dup.duplicate) {
             skippedTasks.push({ task: t.task, tier: t.tier, matchedTask: dup.matchedTask ?? "", matchedTier: dup.matchedTier });
@@ -1323,15 +1569,17 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
             needs.push(mapped);
           }
         }
+        const explicitWrites = Array.isArray(t.writes) ? t.writes.map(String) : [];
+        const inferredWrites = explicitWrites.length > 0 ? explicitWrites : inferTaskWritePaths(String(t.task ?? ""), t.cwd || cwd);
         return {
           task: String(t.task ?? ""),
           needs: needs.length > 0 ? needs : undefined,
           why: typeof t.why === "string" ? t.why : undefined,
-          writes: Array.isArray(t.writes) ? t.writes.map(String) : undefined,
+          writes: inferredWrites.length > 0 ? inferredWrites : undefined,
           tier: typeof t.tier === "string" ? t.tier : undefined,
           lane: t.lane,
           cwd: t.cwd,
-          verify: normalizeVerify(t.verify)?.command,
+          verify: normalizeVerify(t.verify)?.command || inferVerifyCommand(String(t.task ?? ""), t.cwd || cwd),
           context: t.context === "fresh" ? "fresh" : t.context === "ledger" ? "ledger" : undefined,
           diversity: t.diversity === true,
           sequential: t.sequential === true,
@@ -1350,7 +1598,7 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
 
       const planGoal = typeof params.goal === "string" && params.goal.trim() ? params.goal.trim() : undefined;
       const plan = planBatch(planInputs, {
-        maxTasks: 8,
+        maxTasks: 32,
         tierCapacity: planCapacity,
         ...(planGoal ? { goal: planGoal } : {}),
       });
@@ -1512,10 +1760,40 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
       } : null;
       const batchLedgerDir = ledgerState ? initLedger(getInstanceDir(), ledgerState) : null;
 
+      // Register EVERY planned task (including later waves) in the shared
+      // workspace registry as `queued`, so another batch/session cannot plan
+      // the same target while this one waits for capacity.
+      const taskWsIds = new Map<number, string>();
+      const rejectedNodes = new Map<number, { existing: WorkspaceTask; reason: string }>();
+      for (const node of plan.launch) {
+        const spec = taskByIndex.get(node.index);
+        const taskText = String(spec?.task ?? node.task ?? "");
+        const regCwd = spec?.cwd || cwd;
+        const writes = Array.isArray(spec?.writes) ? spec.writes.map(String) : inferTaskWritePaths(taskText, regCwd);
+        try {
+          const reg = registerWorkspaceTask(cwd, {
+            task: taskText,
+            tier: String(spec?.tier || "active"),
+            batchId,
+            cwd,
+            writes,
+            verify: normalizeVerify(spec?.verify)?.command,
+            status: "queued",
+            allowDuplicate: spec?.diversity === true || spec?.sequential === true,
+          });
+          if (reg.duplicate) {
+            rejectedNodes.set(node.index, { existing: reg.duplicate.existing, reason: reg.duplicate.reason });
+          } else {
+            taskWsIds.set(node.index, reg.task.id);
+          }
+        } catch { /* registry must never block a launch */ }
+      }
+
       const batch: PendingBatch = {
         id: batchId,
         startedAt: Date.now(),
-        deadlineAt: Date.now() + BATCH_DEADLINE_MS,
+        deadlineAt: null,
+        firstLaunchAt: undefined,
         agentIds: [],
         skipped: skippedTasks,
         results: new Map(),
@@ -1533,6 +1811,12 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
         verifyByAgent: new Map(),
         ledger: ledgerState,
         ledgerDir: batchLedgerDir,
+        taskWsIds,
+        agentWsIds: new Map(),
+        rejectedNodes,
+        launchingWave: -1,
+        pendingVerifications: new Map(),
+        verifyRunning: false,
       };
       // A brand-new batch is an explicit launch: clear any sticky halt left over
       // from a previous `/tmg halt` (or a disable/enable cycle). Without this the
@@ -1710,11 +1994,11 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
     // `bg("toolPendingBg")`, so an empty line was painted as a black line and a
     // frequently-called harvest left a trail of them in the transcript.
     renderShell: "self",
-    description: "Instant, non-blocking snapshot of Trimegisto agents. Use this instead of sleep/polling when you need to integrate available results. Never waits for running agents.",
-    promptSnippet: "Instant agent snapshot; never poll waiting.",
+    description: "Instant non-blocking agent snapshot; never waits.",
+    promptSnippet: "Instant agent snapshot; never poll.",
     parameters: Type.Object({
-      includeOutput: Type.Optional(Type.Boolean({ description: "Include output previews (default true)" })),
-      maxOutputChars: Type.Optional(Type.Number({ description: "Max chars per agent output preview (default 1200)" })),
+      includeOutput: Type.Optional(Type.Boolean({ description: "Include outputs." })),
+      maxOutputChars: Type.Optional(Type.Number({ description: "Max chars/output." })),
     }),
     async execute(_toolCallId, params) {
       const includeOutput = params.includeOutput !== false;
@@ -1890,6 +2174,7 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
           // later edits.
           if (!config.loopSupervisor) config.loopSupervisor = {};
           applyGuardConfig(loopSupervisor, foldDedupeFlagIntoGuard(config) ?? config.loopSupervisor);
+          syncSpawnToolAvailability();
         },
         syncWatchdog: applyWatchdogConfig,
         syncReaper: applyReaperConfig,
@@ -1948,6 +2233,9 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
     fs.mkdirSync(instDir, { recursive: true });
     setInstanceDir(instDir);
     cleanupOrphanedInstances();
+    // A reload keeps the OS pid; the old extension instance is gone, so its
+    // queued/running workspace tasks must not linger as active forever.
+    try { cleanupWorkspaceForRestartedPid(process.pid); } catch { /* ignore */ }
 
     // Resolve the subagent extension path
     const subExtPath = findSubagentExtensionPath();
@@ -2010,9 +2298,18 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
         const migrated = migratedCompaction[tier];
         if (migrated !== undefined) config[tier].compactionThreshold = migrated;
       }
+      // Migrate legacy harmful defaults (recursive nesting=5, reaper=300s).
+      const legacyMig = migrateLegacyDefaults(savedConfig as any, (savedConfig as any)?._schemaVersion);
+      if (legacyMig.loopMaxSpawnDepth !== undefined) {
+        config.loopSupervisor = { ...config.loopSupervisor, maxSpawnDepth: legacyMig.loopMaxSpawnDepth };
+      }
+      if (legacyMig.reaperTerminalIdleSeconds !== undefined) {
+        config.reaper = { ...config.reaper, terminalIdleSeconds: legacyMig.reaperTerminalIdleSeconds };
+        applyReaperConfig();
+      }
       // Persist the migration once (bumps _schemaVersion) so a later manual
       // value equal to an old default is not reset on every load.
-      if (Object.keys(migratedCompaction).length > 0) saveConfig();
+      if (Object.keys(migratedCompaction).length > 0 || Object.keys(legacyMig).length > 0) saveConfig();
 
       // Apply the swarm guard config through the SAME choke point the save path
       // uses: fold the top-level dedupe flag into the guard block, then push once.
@@ -2020,12 +2317,14 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
       // `{dedupeCrossAgent}` one running last — an ordering accident, not a
       // guarantee (ANGLE A of the guard QA: fragile-order dependency).
       applyGuardConfig(loopSupervisor, foldDedupeFlagIntoGuard(config) ?? config.loopSupervisor);
+      syncSpawnToolAvailability();
     }
 
     // If config was loaded from session entry but not yet in the file, sync it
     if (!saved && configEntry?.data) {
       saveConfig();
     }
+    syncSpawnToolAvailability();
 
     // Refresh the trimegisto tool description so the coordinator sees the
     // current tier availability (enabled/disabled, models loaded)
@@ -2105,9 +2404,15 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
     haltAll();
     ctxRef = null;
 
-    // Clean up instance directory
+    // Keep the instance directory (batches/ledger) as evidence for post-mortems;
+    // orphan cleanup prunes it after 7 days. Only transient IPC dirs are cleared.
     if (instanceId) {
-      try { fs.rmSync(getInstanceDir(), { recursive: true, force: true }); } catch { /* ignore */ }
+      try {
+        const inst = getInstanceDir();
+        for (const sub of ["requests", "responses", "locks", "control"]) {
+          try { fs.rmSync(path.join(inst, sub), { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      } catch { /* ignore */ }
       instanceId = null;
     }
   });
@@ -2378,9 +2683,59 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
   // a `trimegisto` batch has actually LAUNCHED. Read-only tools stay open so
   // the model can plan the batch. After MAX_GATE_BLOCKS refusals it fails open
   // so a stuck model can still finish (never brick the session).
-  pi.on("tool_call", async (event: any) => {
-    if (!config.enabled || IS_WORKER || !turnDelegationRequired || turnDelegationLaunched) return;
-    if (!isMutatingToolCall(String(event?.toolName ?? ""), (event?.input ?? {}) as Record<string, unknown>)) return;
+  pi.on("tool_call", async (event: any, ctx: any) => {
+    if (!config.enabled || IS_WORKER) return;
+    const toolName = String(event?.toolName ?? "").toLowerCase();
+    const input = (event?.input ?? {}) as Record<string, any>;
+
+    // ── Workspace reservation / git coordination for the principal ──
+    // Even after a batch launched (gate cleared), the principal must not
+    // overwrite a file an agent owns or sweep in-flight writes into a commit.
+    if (isMutatingToolCall(toolName, input as Record<string, unknown>)) {
+      const cwd = ctx?.cwd || process.cwd();
+      const files: string[] = [];
+      if (toolName === "edit" || toolName === "write") {
+        const p = input.path ?? input.file_path ?? input.filePath;
+        if (typeof p === "string" && p.trim()) files.push(p);
+      } else if (toolName === "bash" || toolName === "powershell") {
+        const cmd = String(input.command ?? "");
+        files.push(...extractBashWritePaths(cmd, cwd));
+        // Project generators (scripts/build.py --test TST-XXX) rewrite files
+        // inside that test directory even without a shell redirect.
+        const bm = cmd.match(/\bbuild\.py\b[^\n]*--test\s+(TST-\d+)/i);
+        if (bm) {
+          for (const root of workspaceRootsForCommand(cmd, cwd)) {
+            files.push(path.join(root, "tests", `${bm[1]}-*/`));
+          }
+        }
+      }
+      if (files.length > 0) {
+        const conflict = findReservationConflict(cwd, files, { cwd });
+        if (conflict) {
+          return {
+            block: true,
+            reason: `⛔ ${conflict.path} está reservado por ${conflict.reservation.agentId || conflict.reservation.taskId} (tarea ${conflict.reservation.taskId}). Espera a que termine o coordina antes de escribir.`,
+          };
+        }
+      }
+      if ((toolName === "bash" || toolName === "powershell") && /\bgit\s+(?:[^;&|\n]*\s)?(?:add|commit|reset|checkout|restore|merge|rebase|clean)\b/i.test(String(input.command ?? ""))) {
+        try {
+          const roots = workspaceRootsForCommand(String(input.command ?? ""), cwd);
+          const active = roots.flatMap(r => listWorkspaceTasks(r, { activeOnly: true }));
+          if (active.length > 0) {
+            const sample = active.slice(0, 3).map(t => `${t.agentId || t.id}:${(t.targetIds[0] || t.task.slice(0, 30))}`).join(", ");
+            return {
+              block: true,
+              reason: `⛔ Hay ${active.length} tarea(s) activa(s) en este workspace (${sample}). No ejecutes git add/commit mientras los agentes escriben; espera a la reconciliación o coordina el commit.`,
+            };
+          }
+        } catch { /* registry must never block normal git */ }
+      }
+    }
+
+    // ── Hard delegation gate ──
+    if (!turnDelegationRequired || turnDelegationLaunched) return;
+    if (!isMutatingToolCall(toolName, input as Record<string, unknown>)) return;
     if (turnDelegationBlocks >= MAX_GATE_BLOCKS) { turnDelegationLaunched = true; return; }
     turnDelegationBlocks += 1;
     return {
@@ -2391,6 +2746,40 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
         maxBlocks: MAX_GATE_BLOCKS,
       }),
     };
+  });
+
+  // Principal write tracking: record overwritten files and emit change
+  // notifications so active agents see that a shared file changed under them.
+  pi.on("tool_result", async (event: any, ctx: any) => {
+    if (!config.enabled || IS_WORKER || event?.isError) return;
+    const toolName = String(event?.toolName ?? "").toLowerCase();
+    if (toolName !== "edit" && toolName !== "write" && toolName !== "bash" && toolName !== "powershell") return;
+    const input = (event?.input ?? {}) as Record<string, any>;
+    const cwd = ctx?.cwd || process.cwd();
+    const files: string[] = [];
+    if (toolName === "edit" || toolName === "write") {
+      const p = input.path ?? input.file_path ?? input.filePath;
+      if (typeof p === "string" && p.trim()) files.push(p);
+    } else {
+      files.push(...extractBashWritePaths(String(input.command ?? ""), cwd));
+    }
+    for (const f of files.slice(0, 20)) {
+      try {
+        recordWorkspaceFileWrite(cwd, { taskId: `principal-${process.pid}`, agentId: "principal", path: f, operation: toolName });
+        const abs = path.isAbsolute(f) ? path.resolve(f) : path.resolve(cwd, f);
+        const wsCwd = findWorkspaceRoot(path.dirname(abs));
+        const dir = getWorkspaceNotificationsDir(wsCwd);
+        const notif = {
+          notificationId: `ctx-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          filePath: abs,
+          modifiedBy: "principal",
+          operation: toolName,
+          timestamp: Date.now(),
+          summary: `principal ${toolName} ${path.basename(f)}`,
+        };
+        fs.writeFileSync(path.join(dir, `${notif.notificationId}.json`), JSON.stringify(notif), { encoding: "utf-8", mode: 0o600 });
+      } catch { /* ignore */ }
+    }
   });
 
   // A `trimegisto` call only clears the gate when a batch REALLY launched:

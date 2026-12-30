@@ -24,6 +24,15 @@ import type { AgentInstance, AgentResult, AgentStatus, AgentTier, TierConfig, Ag
 import { formatTierLabel } from "./config.ts";
 import { scanSpawnRequests, writeSpawnResponse, cleanupStaleFiles, setInstanceDir as setIpcInstanceDir } from "./ipc.ts";
 import { releaseAllAgentLocks, setInstanceDir as setLockInstanceDir } from "./file-lock.ts";
+import {
+  extractWritePaths,
+  registerWorkspaceTask,
+  findWorkspaceDuplicate,
+  linkWorkspaceTaskAgent,
+  completeWorkspaceTask,
+  reserveWorkspaceFiles,
+  releaseWorkspaceReservations,
+} from "./workspace-registry.ts";
 import { displayTaskOf } from "./task-display.ts";
 import { clearAgentControls, condenseForCompaction } from "./agent-control.ts";
 import { broadcastFileChange, clearAgentContext, setInstanceDir as setContextInstanceDir } from "./context-broker.ts";
@@ -31,6 +40,7 @@ import { type LoopSupervisor, type LoopAlert } from "./loop-supervisor.ts";
 import { speed } from "./speed.ts";
 import { isDuplicateTask, registerTask, forgetTask } from "./task-dedup.ts";
 import { classifyLane } from "./plan-graph.ts";
+import { looksLikeMalformedToolcall } from "./enforcement.ts";
 import { buildSharedContextPreamble } from "./shared-context.ts";
 import {
   ModelHealth,
@@ -198,6 +208,17 @@ export function getReaperConfig(): { enabled: boolean; terminalIdleMs: number; m
  */
 const lastUse = new Map<string, number>();
 
+/** Usage of reaped agents: session totals must stay monotonic even after the
+ *  agent object is freed (the dashboard used to drop tokens when reaping). */
+const archivedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
+export function getArchivedUsage(): typeof archivedUsage {
+  return { ...archivedUsage };
+}
+export function resetArchivedUsage(): void {
+  archivedUsage.input = 0; archivedUsage.output = 0; archivedUsage.cacheRead = 0;
+  archivedUsage.cacheWrite = 0; archivedUsage.cost = 0; archivedUsage.contextTokens = 0; archivedUsage.turns = 0;
+}
+
 export function touchAgent(id: string): void {
   lastUse.set(id, Date.now());
 }
@@ -216,6 +237,13 @@ export function removeAgent(id: string): boolean {
   const agent = agents.get(id);
   if (!agent) return false;
   if (!isTerminalStatus(agent.status)) return false;
+  archivedUsage.input += agent.usage.input || 0;
+  archivedUsage.output += agent.usage.output || 0;
+  archivedUsage.cacheRead += agent.usage.cacheRead || 0;
+  archivedUsage.cacheWrite += agent.usage.cacheWrite || 0;
+  archivedUsage.cost += agent.usage.cost || 0;
+  archivedUsage.contextTokens += agent.usage.contextTokens || 0;
+  archivedUsage.turns += agent.usage.turns || 0;
   agents.delete(id);
   lastUse.delete(id);
   try { releaseAllAgentLocks(id); } catch { /* already released */ }
@@ -446,7 +474,7 @@ export function effectiveSpawnCapacity(tier: AgentTier, maxParallel: number, poo
  * retry: a worker that re-calls the same spawn gets the same failure, and
  * antiloop's repeated-failing-outcome heuristic then HALTS the worker mid-task
  * (observed: every agent of a 6-wide batch killed at ~138s). The guidance is
- * therefore explicit: do not retry the spawn, do the work solo.
+ * therefore explicit: do not retry the spawn and do not duplicate the work.
  */
 export function formatSpawnCapacityRefusal(opts: {
   tier: AgentTier;
@@ -457,8 +485,8 @@ export function formatSpawnCapacityRefusal(opts: {
   const pool = Number.isFinite(opts.poolSize) && opts.poolSize >= 1 ? Math.floor(opts.poolSize) : 1;
   const capacity = effectiveSpawnCapacity(opts.tier, opts.maxParallel, pool);
   return `Cannot spawn ${formatTierLabel(opts.tier)}: max parallel limit reached (${opts.running}/${capacity} agents active across ${pool} model(s)). ` +
-    `Do NOT retry this spawn: the pool is saturated and an identical retry repeats the same failing call. ` +
-    `Complete the task yourself now (solo), or split it into smaller steps you can run directly.`;
+    `Do NOT retry this spawn and do NOT duplicate the work yourself (that double-spends the same task): ` +
+    `report the capacity block to the coordinator, or continue with a disjoint non-overlapping step.`;
 }
 
 /**
@@ -608,6 +636,8 @@ export function launchAgent(
   /** When true, do NOT inject the ambient shared-context preamble (other
    *  agents' notes / read files): the worker gets an independent attempt. */
   freshContext: boolean = false,
+  /** Workspace registry task id (shared cross-batch coordination). */
+  workspaceTaskId?: string,
 ): AgentInstance {
   // An explicit launch means the user is starting work again.
   halted = false;
@@ -626,6 +656,8 @@ export function launchAgent(
     stderr: "",
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
     parentId,
+    cwd,
+    workspaceTaskId,
     log: [],
   };
 
@@ -785,6 +817,9 @@ export function launchAgent(
           TRIMEGISTO_INSTANCE_DIR: instanceDir || path.join(getAgentDir(), "trimegisto"),
           // Tell the sub-agent extension its own ID for lock/context tracking
           TRIMEGISTO_AGENT_ID: id,
+          TRIMEGISTO_WORKSPACE_TASK_ID: workspaceTaskId || "",
+          TRIMEGISTO_WORKSPACE_DIR: cwd,
+          TRIMEGISTO_ALLOW_SPAWN: ((loopSupervisor?.getConfig?.().maxSpawnDepth ?? 1) > 1) ? "1" : "0",
         },
       });
 
@@ -841,7 +876,19 @@ export function launchAgent(
       gotFirstResponse = false;
       lastProgressAt = Date.now();
       compactingSince = null;
-      const { firstResponseMs, idleMs, maxRuntimeMs } = watchdogTimeouts;
+      // Per-tier watchdog wins when configured (local models get generous
+      // first-response/idle budgets; the global config remains the fallback).
+      const tierWd = (config as any).watchdog;
+      const secToMs = (v: any): number => Math.max(0, (Number.isFinite(Number(v)) ? Number(v) : 0)) * 1000;
+      const firstResponseMs = tierWd?.firstResponseSeconds !== undefined
+        ? secToMs(tierWd.firstResponseSeconds)
+        : watchdogTimeouts.firstResponseMs;
+      const idleMs = tierWd?.idleSeconds !== undefined
+        ? secToMs(tierWd.idleSeconds)
+        : watchdogTimeouts.idleMs;
+      const maxRuntimeMs = tierWd?.maxRuntimeSeconds !== undefined
+        ? secToMs(tierWd.maxRuntimeSeconds)
+        : watchdogTimeouts.maxRuntimeMs;
       if (firstResponseMs > 0) {
         responseTimer = setTimeout(() => {
           if (!gotFirstResponse && instance.status === "running") {
@@ -981,6 +1028,15 @@ export function launchAgent(
             }
           }
           if (messageText) instance.finalOutput = messageText;
+          if (looksLikeMalformedToolcall(messageText)) {
+            const malEntry: AgentLogEntry = {
+              ts: Date.now(),
+              level: "error",
+              text: "⚠️ Malformed textual tool call detected (<tool_call>/<function=...>) — steering agent to retry with a real tool call",
+            };
+            instance.log.push(malEntry);
+            notifyAgentLog(id, malEntry);
+          }
 
           notifyStateChange();
         }
@@ -1094,7 +1150,13 @@ export function launchAgent(
           setAgentStatus(instance, "error");
           if (!instance.stopReason) instance.stopReason = `exit:${exitCode}`;
         } else if (instance.status === "running") {
-          setAgentStatus(instance, "done");
+          if (looksLikeMalformedToolcall(instance.finalOutput)) {
+            setAgentStatus(instance, "error");
+            instance.stopReason = "malformed_toolcall";
+            instance.stderr += "\nMalformed textual tool call in final output (no real tool invocation).";
+          } else {
+            setAgentStatus(instance, "done");
+          }
         }
 
         // ── Model health: record success/failure for this attempt BEFORE
@@ -1125,6 +1187,7 @@ export function launchAgent(
 
         // Release file locks held by this agent
         releaseAllAgentLocks(id);
+        try { releaseWorkspaceReservations(cwd, { agentId: id }); } catch { /* ignore */ }
         // Clean up context tracking data
         clearAgentContext(id);
         // Freeze speed telemetry: keep last measured values, drop live phases
@@ -1173,6 +1236,7 @@ export function launchAgent(
 
         // Release file locks held by this agent
         releaseAllAgentLocks(id);
+        try { releaseWorkspaceReservations(cwd, { agentId: id }); } catch { /* ignore */ }
         // Clean up context tracking data
         clearAgentContext(id);
         speed.finalize(id);
@@ -1231,8 +1295,18 @@ export function launchAgent(
       // agents, so this is an independent attempt to compare against. Explicit
       // `needs` edges are still carried by the orchestrator; only the shared
       // preamble is suppressed.
-      const sharedPreamble = !freshContext && instanceDir ? buildSharedContextPreamble(instanceDir, id) : "";
-      const fullPrompt = (sharedPreamble ? sharedPreamble + "\n\n" : "") + config.systemPrompt;
+      const sharedPreamble = !freshContext && instanceDir ? buildSharedContextPreamble(instanceDir, id, cwd) : "";
+      const protocol = [
+        "## Mandatory collaboration protocol (Trimegisto)",
+        "- Subtasks are DISJOINT: never write or edit a file another agent owns. Check/reserve before edit/write (file_lock or automatic reservation).",
+        "- Publish decisive findings/decisions with trimegisto_note and conflicting values with trimegisto_claim(key, value).",
+        "- Track reads with file_read_track (read tools do it automatically too); re-read before editing a file that changed.",
+        "- Workers do NOT run git add/commit/push/reset: leave changes in the worktree; the coordinator commits after reconciliation.",
+        "- Nested spawning is disabled: do NOT call trimegisto_spawn. Execute your assigned task directly; the coordinator already parallelized the work.",
+        "- Use the real tool-call interface (structured tool calls), never literal <tool_call>/<function=...> text.",
+        "- Finish with a concrete verdict; do not wait on other agents or re-spawn the same target.",
+      ].join("\n");
+      const fullPrompt = (sharedPreamble ? sharedPreamble + "\n\n" : "") + config.systemPrompt + "\n\n" + protocol;
       await fs.promises.writeFile(promptFilePath, fullPrompt, { encoding: "utf-8", mode: 0o600 });
 
       // Launch the first attempt on the primary model
@@ -1274,6 +1348,7 @@ export function killAgent(id: string): boolean {
   if (agent.status === "running" || agent.status === "waiting") {
     // Release all file locks held by this agent before killing
     releaseAllAgentLocks(id);
+    try { if (agent.cwd) releaseWorkspaceReservations(agent.cwd, { agentId: id }); } catch { /* ignore */ }
     clearAgentContext(id);
     if (instanceDir) clearAgentControls(instanceDir, id);
 
@@ -1313,6 +1388,7 @@ export function haltAll(): number {
         }, 5000);
       }
       releaseAllAgentLocks(id);
+      try { if (agent.cwd) releaseWorkspaceReservations(agent.cwd, { agentId: id }); } catch { /* ignore */ }
       clearAgentContext(id);
       if (instanceDir) clearAgentControls(instanceDir, id);
       killed++;
@@ -1519,8 +1595,35 @@ export function processSpawnRequests(
       continue;
     }
 
-    // ── Pre-launch dedup: skip near-duplicate tasks already spawned ──
+    // ── Pre-launch dedup: shared workspace registry + legacy in-process ──
+    const taskCwd = request.cwd || cwd;
+    // A child task naturally mentions the same target as its parent task; that
+    // is not a duplicate of "work already running" — it is the parent's own
+    // delegated subtask. Exclude the parent's workspace task id from dedupe.
+    const parentAgent = request.parentId ? getAgent(request.parentId) : undefined;
+    const parentWsIds = parentAgent?.workspaceTaskId ? [parentAgent.workspaceTaskId] : [];
     if (dedupeTasks) {
+      const wsDup = findWorkspaceDuplicate(taskCwd, { task: request.task, cwd: taskCwd, excludeTaskIds: parentWsIds });
+      if (wsDup) {
+        writeSpawnResponse({
+          requestId: request.requestId,
+          result: {
+            agentId: request.requestId,
+            tier,
+            task: request.task,
+            status: "done",
+            output: `⏭ Skipped: duplicate of ${wsDup.existing.agentId || wsDup.existing.taskId || wsDup.existing.id} (${wsDup.reason}): "${wsDup.existing.task.slice(0, 120)}". Reuse that result instead.`,
+            finalOutput: "",
+            stderr: "",
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+            model: undefined,
+            stopReason: "deduplicated",
+            log: [],
+          },
+        });
+        processed++;
+        continue;
+      }
       const dedupe = isDuplicateTask(request.task);
       if (dedupe.duplicate) {
         writeSpawnResponse({
@@ -1542,6 +1645,37 @@ export function processSpawnRequests(
         processed++;
         continue;
       }
+    }
+
+    let wsTaskId: string | undefined;
+    if (dedupeTasks) {
+      const reg = registerWorkspaceTask(taskCwd, {
+        task: request.task,
+        tier,
+        parentId: request.parentId,
+        batchId: "subagent",
+        cwd: taskCwd,
+        status: "queued",
+        excludeTaskIds: parentWsIds,
+      });
+      if (reg.duplicate) {
+        writeSpawnResponse({
+          requestId: request.requestId,
+          result: {
+            agentId: request.requestId,
+            tier,
+            task: request.task,
+            status: "done",
+            output: `⏭ Skipped: duplicate of ${reg.duplicate.existing.agentId || reg.duplicate.existing.id} (${reg.duplicate.reason})`,
+            finalOutput: "", stderr: "",
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+            stopReason: "deduplicated", log: [],
+          },
+        });
+        processed++;
+        continue;
+      }
+      wsTaskId = reg.task.id;
     }
 
     try {
@@ -1566,12 +1700,22 @@ export function processSpawnRequests(
         request.parentId,
         tierModelOverride,
         redundantAgents,
+        false,
+        wsTaskId,
       );
+      if (wsTaskId) {
+        try { linkWorkspaceTaskAgent(request.cwd || cwd, wsTaskId, agent.id, process.pid); } catch { /* ignore */ }
+      }
 
       // Set resolve callback to write IPC response when agent completes
       agent.resolve = (result) => {
         // Allow a legitimate retry if the accepted spawn failed outright
         if (result.status === "error" || result.status === "killed") forgetTask(result.task);
+        if (wsTaskId) {
+          const wsStatus = result.status === "done" ? "done" : result.status === "killed" ? "killed" : "error";
+          try { completeWorkspaceTask(request.cwd || cwd, wsTaskId, wsStatus as any, { agentId: agent.id, verdict: String(result.finalOutput || result.output || result.stderr || "").slice(0, 240) }); } catch { /* ignore */ }
+        }
+        try { releaseWorkspaceReservations(request.cwd || cwd, { agentId: agent.id }); } catch { /* ignore */ }
         writeSpawnResponse({
           requestId: request.requestId,
           result,
