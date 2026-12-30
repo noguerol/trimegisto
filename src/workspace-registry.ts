@@ -329,14 +329,26 @@ export function extractWritePaths(text: string, cwd?: string): string[] {
 
 /** Detect an explicit repo path in a task ("repo /path", "repositorio /path"). */
 export function extractRepoPathFromTask(task: string): string | undefined {
+  const text = String(task ?? "");
+  const isRepoRoot = (p: string): boolean => {
+    try {
+      const abs = path.resolve(p);
+      if (!fs.statSync(abs).isDirectory()) return false;
+      return fs.existsSync(path.join(abs, ".git")) || fs.existsSync(path.join(abs, "scripts", "build.py"));
+    } catch { return false; }
+  };
+  // 1) explicit "repo /path" hint
   const re = /\b(?:repo|repository|repositorio)\s*:?\s*\(?["'`]?([^\s)"'`]+)/gi;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(String(task ?? ""))) !== null) {
+  while ((m = re.exec(text)) !== null) {
     const raw = m[1].replace(/[.,;:]+$/, "");
-    if (!raw) continue;
-    try {
-      if (path.isAbsolute(raw) && fs.statSync(raw).isDirectory()) return path.resolve(raw);
-    } catch { /* ignore */ }
+    if (raw && path.isAbsolute(raw) && isRepoRoot(raw)) return path.resolve(raw);
+  }
+  // 2) any absolute existing repo root mentioned in prose ("in /path/repo ...")
+  const absRe = /(?:^|[\s("'`])(\/[^\s)"'`,;]+)/g;
+  while ((m = absRe.exec(text)) !== null) {
+    const raw = m[1].replace(/[.,;:]+$/, "");
+    if (raw && isRepoRoot(raw)) return path.resolve(raw);
   }
   return undefined;
 }

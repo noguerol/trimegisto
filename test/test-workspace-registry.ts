@@ -47,6 +47,7 @@ console.log("write extraction precision (no repo-root/read-only false writes):")
   fs.writeFileSync(path.join(nested, "scripts_build.py"), "# dummy\n");
   const task = "Upgrade tests/TST-024-*/test.yaml (repo " + nested + ") and run scripts/build.py";
   check("repo path detected from task", extractRepoPathFromTask(task) === nested, extractRepoPathFromTask(task));
+  check("repo path detected without 'repo' keyword", extractRepoPathFromTask("replace generic content in " + nested + " now") === nested, extractRepoPathFromTask("replace generic content in " + nested + " now"));
   check("existing directory path is not a write", extractWritePaths(`edit ${nested} file`, repo).every(p => !p.endsWith("subrepo")), extractWritePaths(`edit ${nested} file`, repo));
   const inferred = inferTaskWritePaths(task, nested);
   check("inferred writes keep TST outputs", inferred.some(p => /TST-024/.test(p)), inferred);

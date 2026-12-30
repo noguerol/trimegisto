@@ -287,9 +287,9 @@ export default function (pi: ExtensionAPI) {
   interface PendingBatch {
     id: string;
     startedAt: number;
-    /** Deadline starts at the first wave launch, not at batch creation. */
+    /** Deadline is per wave: it starts when the current wave launches its first agent. */
     deadlineAt: number | null;
-    firstLaunchAt?: number;
+    waveStartedAt?: number;
     agentIds: string[];
     skipped: { task: string; tier: string; matchedTask: string; matchedTier?: string }[];
     results: Map<string, any>;
@@ -347,8 +347,11 @@ export default function (pi: ExtensionAPI) {
     return Number.isFinite(raw) && raw > 0 ? Math.max(60_000, raw) : 30 * 60_000;
   })();
   function batchDeadlineReached(batch: PendingBatch): boolean {
-    if (batch.firstLaunchAt === undefined) return false; // queued batches never expire before launching
-    return Date.now() >= batch.firstLaunchAt + BATCH_DEADLINE_MS;
+    // Per-wave deadline: each wave gets a full window from its own launch.
+    // Using a batch-wide timestamp starved later waves (wave 2 launched after
+    // 25 min of wave 1 and was killed 5 min later).
+    if (batch.waveStartedAt === undefined) return false;
+    return Date.now() >= batch.waveStartedAt + BATCH_DEADLINE_MS;
   }
   function wsStatusOfResult(result: any): "done" | "verify_failed" | "error" | "killed" {
     if (result?.status === "done") {
@@ -729,6 +732,8 @@ export default function (pi: ExtensionAPI) {
     if (batch.launchingWave !== waveIndex) {
       batch.waveAgentIds = [];
       batch.launchingWave = waveIndex;
+      batch.waveStartedAt = undefined;
+      batch.deadlineAt = null;
     }
     let allDone = true;
 
@@ -811,9 +816,9 @@ export default function (pi: ExtensionAPI) {
           agent = launchAgent(tier, launchTaskText, config[tier], nodeCwd, undefined, taskModelOverride, config.redundantAgents, spec?.context === "fresh", ownWsId);
         }
         agent.displayTask = taskText;
-        if (batch.firstLaunchAt === undefined) {
-          batch.firstLaunchAt = Date.now();
-          batch.deadlineAt = batch.firstLaunchAt + BATCH_DEADLINE_MS;
+        if (batch.waveStartedAt === undefined) {
+          batch.waveStartedAt = Date.now();
+          batch.deadlineAt = batch.waveStartedAt + BATCH_DEADLINE_MS;
         }
         batch.agentIds.push(agent.id);
         batch.waveAgentIds.push(agent.id);
@@ -1793,7 +1798,7 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
         id: batchId,
         startedAt: Date.now(),
         deadlineAt: null,
-        firstLaunchAt: undefined,
+        waveStartedAt: undefined,
         agentIds: [],
         skipped: skippedTasks,
         results: new Map(),
