@@ -137,6 +137,14 @@ console.log("isMutatingToolCall: reads and trimegisto stay open:");
   check("BASH is case-insensitive", isMutatingToolCall("BASH", { command: "rm x" }) === true);
 }
 
+console.log("direct-output requests are atomic:");
+{
+  const htmlPrompt = "Create a 3D voxel art scene of a Japanese pagoda in a garden using Three.js BoxGeometry. Return a single self-contained HTML file. Output ONLY the HTML file with no commentary.";
+  check("output-only prompt is atomic (no delegation nudge loop)", isAtomicPrompt(htmlPrompt) === true);
+  const refactor = "refactoriza el módulo de auth y añade tests de integración";
+  check("real multi-part code work stays non-atomic", isAtomicPrompt(refactor) === false);
+}
+
 console.log("messages:");
 {
   const reason = formatDelegationGateReason({ attempt: 1, capacity: "3 parallel slots configured.", maxBlocks: MAX_GATE_BLOCKS });

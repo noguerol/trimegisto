@@ -167,7 +167,7 @@ const TierEnum = StringEnum(["active", "t1", "t2", "t3"] as const, {
 });
 
 const LaneEnum = StringEnum(["open", "gated", "closed"] as const, {
-  description: "Blast radius: open|gated|closed.",
+  description: "open=normal (default); gated=wide reversible; closed=REFUSED (irreversible only: delete/deploy/migrate/prod/credentials). Omit for normal work.",
 });
 
 const TrimegistoTaskItem = Type.Object({
@@ -1432,6 +1432,9 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
   const loadContextPrune = () => (contextPruneImport ??= import("./context-prune.ts"));
 
   function buildToolDescription(): string {
+    if (!config.enabled) {
+      return "Trimegisto is DISABLED globally (/tmg enable). Do not delegate: answer or act directly.";
+    }
     return [
       "Launch parallel sub-agents.",
       "Delegate by default: one batch for any splitting request; fill ENABLED slots. Solo only if atomic.",
@@ -1450,7 +1453,9 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
     name: "trimegisto",
     label: "Trimegisto Multi-Agent",
     description: buildToolDescription(),
-    promptSnippet: "Delegate by default: one batch for any request that splits; fill every ENABLED slot; never poll to wait.",
+    promptSnippet: config.enabled
+      ? "Delegate by default: one batch for any request that splits; fill every ENABLED slot; never poll to wait."
+      : "Trimegisto is disabled (/tmg enable).",
     parameters: Type.Object({
       tasks: Type.Array(TrimegistoTaskItem, {
         description: "Tasks (max 32; auto waves).",
@@ -1630,8 +1635,8 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
         return {
           content: [{
             type: "text",
-            text: `${plan.summary}\n\n⛔ **No agents launched.** Trimegisto refuses high-consequence work (closed lane). ` +
-              `Resolve the blockers, move the task to an open lane, or ask the user to decide explicitly.` +
+            text: `${plan.summary}\n\n⛔ **No agents launched.** \`lane:"closed"\` means the tool REFUSES the batch (irreversible work only). ` +
+              `If this is normal reversible work, retry with lane omitted or "open"; otherwise resolve the blockers or ask the user.` +
               (planNotes.length > 0 ? `\n\n${planNotes.join("\n")}` : ""),
           }],
           details: { plan: planDetails, tasks: [] },
@@ -2137,6 +2142,7 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
         } catch {}
       }
       saveConfig();
+      try { registerMainTool(); } catch { /* tool may not be registered yet */ }
     },
     haltAll,
     haltAgent: (agentId: string) => killAgent(agentId),

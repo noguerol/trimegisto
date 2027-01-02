@@ -129,6 +129,11 @@ export function isAtomicPrompt(prompt: string): boolean {
   if (text.endsWith("?") && text.length <= 160 && !verb && !path) return true;
 
   const words = text.split(/\s+/).filter(Boolean).length;
+  // Explicit direct-output requests ("Output ONLY the HTML", "return only JSON",
+  // no commentary) are single-answer work: nudging them into a delegation loop
+  // contradicts the user's instruction and wastes a turn.
+  if (/\b(?:output|return|reply|respond|answer)\s+only\b|\bonly\s+(?:output|return|reply|respond)\b|\bno commentary\b/i.test(text)) return true;
+
   if (words <= 12 && !verb && !path && !COORD_RE.test(text) && !LIST_MARKER_RE.test(text)) return true;
 
   if (words <= 20 && paths === 1 && verbs <= 1 && !COORD_RE.test(text) && !LIST_MARKER_RE.test(text)) {
