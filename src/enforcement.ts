@@ -160,7 +160,7 @@ export function shouldRequireDelegation(input: GateDecisionInput): boolean {
 // ---------------------------------------------------------------------------
 
 /**
- * Some local models (observed with qwen on llama-infra) sometimes emit the
+ * Some local models sometimes emit the
  * tool call as literal assistant text instead of a structured tool call:
  *   <tool_call>
  *   <function=bash>

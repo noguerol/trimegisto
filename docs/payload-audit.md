@@ -55,7 +55,7 @@ Real-config tier lines (also used in the policy, produced by the same `tierStatu
 
 | tier | chars |
 |---|---:|
-| `- Active: ✓ ENABLED [<active-model>] (max 2 parallel)` | 62 |
+| `- Active: ✓ ENABLED [<model>] (max 2 parallel)` | 62 |
 | `- T1: ✗ unavailable (spawn-only-on-active) [<local-model>] (max 1 parallel)` | 105 |
 | `- T2: ✗ unavailable (spawn-only-on-active) [<local-model>] (max 1 parallel)` | 97 |
 | `- T3: ✗ unavailable (spawn-only-on-active) [<local-model>] (max 8 parallel)` | 102 |
@@ -211,7 +211,7 @@ Ranked by *savings × confidence ÷ risk*. "Tool block" = the `{name,description
 | 3 | Trim verbose TypeBox param descriptions: `lane` 216→~40, `sequential` 202→~40, `verify` 258→~90, `context` 211→~70, `diversity` 177→~60. Rare/opt-in fields; move detail to README/skill. | `src/index.ts:136–160` | **−500 … −800** tool block | Low–medium — opt-in params, but `lane` semantics gate irreversible actions |
 | 4 | Drop the 4 tier lines + `Tiers now:` from `buildToolDescription()` (lines 7–11). Live availability is already in the policy **and** re-injected per turn by `formatDirectiveContent()`. | `src/index.ts:1272–1276` | **−377** (real) / **−239** (default) tool block | Medium — a caller that suppresses the policy loses availability from the tool card |
 | 5 | Compress policy rules that duplicate the schema: `RULE_VERIFY` 201→~60, `RULE_GRAPH` 165→~45, `RULE_FRESH` 147→~40. | `src/index.ts:1236–1238` + policy | **−368** policy | Low — param descriptions keep the detail |
-| 6 | Shorten tier model strings to short ids (`<local-model>`, `<local-model>`, `<local-model>`; drop `(bruma:8081)` etc.). | `tierStatusLine()` consumers | **−~200** policy (and −~200 tool block if candidate 4 is not applied) | Medium — the host tag aids routing diagnostics |
+| 6 | Shorten tier model strings to short ids (`<local-model>`, `<local-model>`, `<local-model>`; drop `(host:port)` etc.). | `tierStatusLine()` consumers | **−~200** policy (and −~200 tool block if candidate 4 is not applied) | Medium — the host tag aids routing diagnostics |
 | 7 | Remove the two role/spawn lines (13, 14; 163) from the tool description, keeping only `IDs: t0a,t1a,t2b,t3c.` (~26). | `src/index.ts:1278–1279` | **−137** tool block | Low — both statements exist verbatim-ish in the policy |
 | 8 | Shorten the policy preamble line (`Injected by the Trimegisto extension…`, ~230) to ~60 while keeping the origin/not-a-request framing. | `src/tier-status.ts:125` | **−170** policy | Medium — this line exists to stop "instructions with no request" refusals |
 | 9 | Fold `trimegisto_harvest` into the main tool (e.g. `harvest: true` / a `mode` param) and drop the second registration. | `src/index.ts:1775` | **−447** tool schema (**−538** full object) | Medium–high — removes a tool slot from the model's choice set; RULE_NOWAIT still points at harvest |

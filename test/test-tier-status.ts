@@ -30,8 +30,8 @@ const check = (name: string, ok: boolean, detail?: unknown) => {
 console.log("formatTierStatusLine: the basic shapes:");
 {
   check("enabled line marks with ✓ ENABLED and includes the model",
-    formatTierStatusLine("T2", { enabled: true, reason: "", model: "deepseek-v4-flash", pausedSeconds: null, maxParallel: 4 })
-      === "- T2: ✓ ENABLED [deepseek-v4-flash] (max 4 parallel)");
+    formatTierStatusLine("T2", { enabled: true, reason: "", model: "<model>", pausedSeconds: null, maxParallel: 4 })
+      === "- T2: ✓ ENABLED [<model>] (max 4 parallel)");
   check("disabled line marks with ✗ unavailable and includes the reason",
     formatTierStatusLine("T1", { enabled: false, reason: " (no model)", model: "no model", pausedSeconds: null, maxParallel: 4 })
       === "- T1: ✗ unavailable (no model) [no model] (max 4 parallel)");
@@ -57,7 +57,7 @@ console.log("formatTierStatusLine: parallel cap is the only signal the coordinat
 {
   // This is THE regression case from the user: t2 with maxParallel=2 must be
   // visible in the message so the coordinator does not try to spawn 6.
-  const line = formatTierStatusLine("T2", { enabled: true, reason: "", model: "deepseek-v4-flash", pausedSeconds: null, maxParallel: 2 });
+  const line = formatTierStatusLine("T2", { enabled: true, reason: "", model: "<model>", pausedSeconds: null, maxParallel: 2 });
   check("t2 with 2 slots shows 'max 2 parallel'", line.includes("max 2 parallel"), line);
   check("t2 with 2 slots does NOT show 6 or any larger cap", !/(max [3-9]|max [1-9]\d)/.test(line), line);
 }
@@ -102,7 +102,7 @@ console.log("formatSystemPolicyContent: stable policy for the SYSTEM PROMPT, no 
     rules: ["- Rule one", "- Rule two"],
     tierLines: [
       "- Active (t0): ✓ ENABLED [main pi model] (max 4 parallel)",
-      "- T2: ✓ ENABLED [deepseek-v4-flash] (max 2 parallel)",
+      "- T2: ✓ ENABLED [<model>] (max 2 parallel)",
     ],
   });
   check("self-labelled with <trimegisto-policy>", out.startsWith("<trimegisto-policy>") && out.trimEnd().endsWith("</trimegisto-policy>"));
@@ -192,11 +192,11 @@ console.log("formatUnavailableTiersMessage: gate rejection includes the same per
 {
   const out = formatUnavailableTiersMessage("active, t1", [
     "- Active (t0): ✗ unavailable (disabled) [no active model]",
-    "- T2: ✓ ENABLED [deepseek-v4-flash] (max 2 parallel)",
+    "- T2: ✓ ENABLED [<model>] (max 2 parallel)",
   ]);
   check("rejection message names the bad tier(s)", out.includes("Cannot spawn tier(s): active, t1"));
   check("rejection explains the failure", out.includes("not available right now (disabled or no model configured)"));
-  check("rejection includes the live tier list (so a retry knows what IS available)", out.includes("Tiers now:") && out.includes("- T2: ✓ ENABLED [deepseek-v4-flash] (max 2 parallel)"));
+  check("rejection includes the live tier list (so a retry knows what IS available)", out.includes("Tiers now:") && out.includes("- T2: ✓ ENABLED [<model>] (max 2 parallel)"));
   check("rejection ends with the config hint", out.trimEnd().endsWith("Configure with /tmg config."));
 }
 

@@ -710,10 +710,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "trimegisto_claim",
     label: "Publish Claim (Trimegisto)",
-    description: "Publish a structured claim (e.g. key 'TST-029.origin' value 'community') so conflicting values from other agents are detected.",
+    description: "Publish a structured claim (e.g. key 'item-42.origin' value 'original') so conflicting values from other agents are detected.",
     promptSnippet: "Publish decisive facts: trimegisto_claim(key, value)",
     parameters: Type.Object({
-      key: Type.String({ description: "Claim key, e.g. 'TST-029.origin' or 'file:version'" }),
+      key: Type.String({ description: "Claim key, e.g. 'item-42.origin' or 'file:version'" }),
       value: Type.String({ description: "Claim value" }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -781,7 +781,7 @@ export default function (pi: ExtensionAPI) {
           };
         }
         const files = extractBashWritePaths(cmd, cwd);
-        const bm = cmd.match(/\bbuild\.py\b[^\n]*--test\s+(TST-\d+)/i);
+        const bm = cmd.match(/\bbuild\.py\b[^\n]*--test\s+(EX-\d+)/i);
         if (bm) {
           for (const root of workspaceRootsForCommand(cmd, cwd)) {
             files.push(path.join(root, "tests", `${bm[1]}-*/`));

@@ -269,27 +269,27 @@ console.log("Test 6 (active override, runtime config, state safety):");
   // session. canSpawnPooled must honor the override or it would wrongly report
   // a paused active tier as spawnable.
   const active = tierConfig("");
-  mh.recordFailure("deepseek/x", "provider", "400");
-  check("active tier blocked with override", !canSpawnPooled("active", active, false, undefined, "deepseek/x"));
-  check("getTierModelBlock agrees with the override", !!getTierModelBlock("active", active, false, "deepseek/x"));
+  mh.recordFailure("provider/x", "provider", "400");
+  check("active tier blocked with override", !canSpawnPooled("active", active, false, undefined, "provider/x"));
+  check("getTierModelBlock agrees with the override", !!getTierModelBlock("active", active, false, "provider/x"));
   check("active tier not blocked for a different model", canSpawnPooled("active", active, false, undefined, "other/model"));
 
   // Disabling the breaker unblocks immediately; the window survives re-enable.
   mh.updateConfig({ enabled: false });
-  check("disable unblocks", !mh.isBlocked("deepseek/x"));
+  check("disable unblocks", !mh.isBlocked("provider/x"));
   mh.updateConfig({ enabled: true });
-  check("re-enable restores open window", mh.isBlocked("deepseek/x"));
+  check("re-enable restores open window", mh.isBlocked("provider/x"));
 
   // list() returns defensive copies (no internal mutation through the snapshot).
   const snap = mh.list();
   snap[0].tiers.push("t3" as any);
   snap[0].model = "hacked";
-  check("list snapshot is a copy", mh.list()[0].model === "deepseek/x" && !mh.list()[0].tiers.includes("t3" as any));
+  check("list snapshot is a copy", mh.list()[0].model === "provider/x" && !mh.list()[0].tiers.includes("t3" as any));
 
   // A success fully resets the backoff so the next trip starts at base again.
-  mh.recordSuccess("deepseek/x");
-  mh.recordFailure("deepseek/x", "provider", "x");
-  check("success resets backoff", mh.cooldownRemainingMs("deepseek/x") === 30_000, mh.cooldownRemainingMs("deepseek/x"));
+  mh.recordSuccess("provider/x");
+  mh.recordFailure("provider/x", "provider", "x");
+  check("success resets backoff", mh.cooldownRemainingMs("provider/x") === 30_000, mh.cooldownRemainingMs("provider/x"));
 
   setModelHealth(null);
 }

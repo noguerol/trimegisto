@@ -40,11 +40,11 @@ console.log("isAtomicPrompt: only genuine one-liners escape the gate:");
   check("english question is atomic", isAtomicPrompt("how does the ledger work?") === true);
   check("short read-only ask is atomic", isAtomicPrompt("resume el repo") === true);
   check("one small change in ONE named file is atomic",
-    isAtomicPrompt("fix the typo in src/a.ts") === true);
+    isAtomicPrompt("adjust a comment in src/a.ts") === true);
   check("no named target stays NON-atomic (forcing)",
-    isAtomicPrompt("implementa login") === false);
+    isAtomicPrompt("crea un panel") === false);
   check("one file + two verbs is NON-atomic",
-    isAtomicPrompt("arregla src/a.ts y a\u00f1ade tests") === false);
+    isAtomicPrompt("edita src/a.ts y crea pruebas") === false);
   check("coordinated multi-action is NON-atomic",
     isAtomicPrompt("refactor the auth module and add tests") === false);
   check("two files is NON-atomic",
@@ -55,7 +55,7 @@ console.log("isAtomicPrompt: only genuine one-liners escape the gate:");
 
 console.log("shouldRequireDelegation: needs capacity AND the default-delegate contract:");
 {
-  const base = { enabled: true, autoSpawn: true, parallelSlots: 4, prompt: "implementa autenticaci\u00f3n con login/logout y tests" };
+  const base = { enabled: true, autoSpawn: true, parallelSlots: 4, prompt: "create a settings page and wire the toggle" };
   check("non-atomic + capacity -> required", shouldRequireDelegation(base) === true);
   check("disabled -> not required", shouldRequireDelegation({ ...base, enabled: false }) === false);
   check("autoSpawn off -> not required", shouldRequireDelegation({ ...base, autoSpawn: false }) === false);
@@ -63,7 +63,7 @@ console.log("shouldRequireDelegation: needs capacity AND the default-delegate co
   check("negative/NaN slots -> not required",
     shouldRequireDelegation({ ...base, parallelSlots: -1 }) === false &&
     shouldRequireDelegation({ ...base, parallelSlots: NaN }) === false);
-  check("atomic prompt -> not required", shouldRequireDelegation({ ...base, prompt: "fix the typo in src/a.ts" }) === false);
+  check("atomic prompt -> not required", shouldRequireDelegation({ ...base, prompt: "adjust a comment in src/a.ts" }) === false);
   check("missing input -> not required", shouldRequireDelegation(undefined as any) === false);
 }
 
@@ -139,9 +139,9 @@ console.log("isMutatingToolCall: reads and trimegisto stay open:");
 
 console.log("direct-output requests are atomic:");
 {
-  const htmlPrompt = "Create a 3D voxel art scene of a Japanese pagoda in a garden using Three.js BoxGeometry. Return a single self-contained HTML file. Output ONLY the HTML file with no commentary.";
-  check("output-only prompt is atomic (no delegation nudge loop)", isAtomicPrompt(htmlPrompt) === true);
-  const refactor = "refactoriza el módulo de auth y añade tests de integración";
+  const directPrompt = "Write a short product blurb for a fictional coffee shop and return it as plain text. Output ONLY the text with no commentary.";
+  check("output-only prompt is atomic (no delegation nudge loop)", isAtomicPrompt(directPrompt) === true);
+  const refactor = "reorganiza el módulo de informes y añade pruebas unitarias";
   check("real multi-part code work stays non-atomic", isAtomicPrompt(refactor) === false);
 }
 

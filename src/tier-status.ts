@@ -52,7 +52,7 @@ export interface TierStatusOpts {
 
 /**
  * Build the single-tier status line. Pure: same input → same output.
- *   `- T2: ✓ ENABLED [deepseek-v4-flash] (max 2 parallel)`
+ *   `- T2: ✓ ENABLED [<model>] (max 2 parallel)`
  *   `- T1: ✗ unavailable (no model) [no model]`
  *   `- t2: ✓ ENABLED [...] ⛔ paused 47s (max 4 parallel)`
  */

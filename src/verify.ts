@@ -135,10 +135,10 @@ export function inferVerifyCommand(task: string, cwd: string): string | undefine
   const text = String(task ?? "");
   const base = cwd && typeof cwd === "string" ? cwd : process.cwd();
   try {
-    // Projects with scripts/build.py --test TST-XXX
-    const tst = text.match(/\bTST[-_ ]?(\d{1,4})\b/i);
+    // Projects with scripts/build.py --test EX-XXX
+    const tst = text.match(/\b([A-Z]{2,8})[-_](\d{1,4})\b/i);
     if (tst) {
-      const id = `TST-${String(Number(tst[1])).padStart(3, "0")}`;
+      const id = `${tst[1].toUpperCase()}-${String(Number(tst[2])).padStart(3, "0")}`;
       const script = path.join(base, "scripts", "build.py");
       if (existsSync(script)) return `python3 scripts/build.py --test ${id}`;
     }

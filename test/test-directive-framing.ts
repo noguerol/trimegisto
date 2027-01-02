@@ -201,7 +201,7 @@ async function main() {
     check("the compact block omits the full delegation rules", !a.includes("Delegation rules:"));
 
     // A decomposable prompt is the only case that pays for the full contract.
-    const multi = await handler({ systemPrompt: "BASE", prompt: "arregla src/a.ts y a\u00f1ade un test en test-a.ts" }, ctxStub);
+    const multi = await handler({ systemPrompt: "BASE", prompt: "edita src/a.ts y crea test-a.ts" }, ctxStub);
     const m = multi?.systemPrompt ?? "";
     check("a decomposable prompt lazy-loads the full policy", m.includes("Delegation rules:"));
     check("the decomposable prompt adds the note with its signals", m.includes("Decomposability check:") && m.includes("2 files"));

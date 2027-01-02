@@ -867,15 +867,15 @@ export function planBatch(tasks: PlanTaskInput[], options?: PlanOptions): PlanDe
   const isDiversity = (i: number): boolean => nodes[i].diversity === true;
   const isSequential = (i: number): boolean => nodes[i].sequential === true;
 
-  // Structured targets: two tasks naming DIFFERENT TST-XXX ids (or disjoint
+  // Structured targets: two tasks naming DIFFERENT EX-XXX ids (or disjoint
   // explicit write paths) are different work even when the prose template is
-  // nearly identical. Text-only similarity used to merge "upgrade TST-024"
-  // with "upgrade TST-025", dropping real tasks ("forced dedupe").
+  // nearly identical. Text-only similarity used to merge "upgrade EX-024"
+  // with "upgrade EX-025", dropping real tasks ("forced dedupe").
   const tstIdsOf = (text: string): string[] => {
     const out = new Set<string>();
-    const re = /\bTST[-_ ]?(\d{1,4})\b/gi;
+    const re = /\b([A-Z]{2,8})[-_](\d{1,4})\b/g;
     let m: RegExpExecArray | null;
-    while ((m = re.exec(String(text ?? ""))) !== null) out.add(`TST-${String(Number(m[1])).padStart(3, "0")}`);
+    while ((m = re.exec(String(text ?? ""))) !== null) out.add(`${m[1].toUpperCase()}-${String(Number(m[2])).padStart(3, "0")}`);
     return [...out].sort();
   };
   const nodeTst = nodes.map(nd => tstIdsOf(nd.task));

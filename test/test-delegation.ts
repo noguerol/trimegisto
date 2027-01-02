@@ -105,8 +105,8 @@ console.log("formatCompactPolicyHint: always-safe default-delegate summary:");
 console.log("analyzeDecomposability: genuine one-liners must NOT be flagged:");
 {
   const negatives = [
-    "arregla el typo",
-    "fix the typo",
+    "corrige la errata",
+    "adjust a comment",
     "\u00bfqu\u00e9 hace este archivo?",
     "what does this function do?",
     "mu\u00e9strame el contenido de src/index.ts",
@@ -114,7 +114,7 @@ console.log("analyzeDecomposability: genuine one-liners must NOT be flagged:");
     "compila el proyecto",
     "run the tests",
     "add a semicolon",
-    "revisa esto y dime qu\u00e9 opinas",
+    "describe this text briefly",
   ];
   for (const p of negatives) {
     const a = analyzeDecomposability(p);
@@ -125,10 +125,10 @@ console.log("analyzeDecomposability: genuine one-liners must NOT be flagged:");
 console.log("analyzeDecomposability: multi-unit requests ARE flagged:");
 {
   const positives: Array<[string, string]> = [
-    ["two files named", "arregla src/a.ts y a\u00f1ade un test en test-a.ts"],
-    ["explicit list", "haz estas dos cosas:\n- arregla el parser\n- actualiza el README"],
-    ["three actions", "crea el endpoint, a\u00f1ade tests y documenta la API"],
-    ["two files + two verbs", "refactoriza src/index.ts and update test-index.ts"],
+    ["two files named", "edita src/a.ts y crea test-a.ts"],
+    ["explicit list", "haz dos cambios:\n- corrige el parser\n- actualiza el README"],
+    ["three actions", "crea el informe, a\u00f1ade gr\u00e1ficos y documenta el proceso"],
+    ["two files + two verbs", "reorganiza src/index.ts and update test-index.ts"],
     ["long multi-part request", "necesito que revises el m\u00f3dulo de configuraci\u00f3n, que a\u00f1adas validaci\u00f3n a los campos, que actualices los tests de config.ts y que documentes el cambio en el README"],
   ];
   for (const [label, p] of positives) {
@@ -158,14 +158,14 @@ console.log("analyzeDecomposability: edge inputs are safe:");
 
 console.log("formatDecomposabilityNote: speaks only when the prompt splits:");
 {
-  const note = formatDecomposabilityNote(analyzeDecomposability("arregla src/a.ts y a\u00f1ade un test en test-a.ts"));
+  const note = formatDecomposabilityNote(analyzeDecomposability("edita src/a.ts y crea test-a.ts"));
   check("non-empty for a decomposable prompt", note.length > 0, note);
   check("names the signals", note.includes("files"), note);
   check("tells the coordinator to plan the batch BEFORE the first edit", /before your first edit/i.test(note));
   check("mentions the gate blocks the first mutating call", /blocked/i.test(note), note);
   check("keeps the atomic escape hatch", /atomic/i.test(note));
   check("empty for an atomic prompt",
-    formatDecomposabilityNote(analyzeDecomposability("fix the typo")) === "");
+    formatDecomposabilityNote(analyzeDecomposability("adjust a comment")) === "");
   check("empty for a missing analysis", formatDecomposabilityNote(undefined as any) === "");
 }
 

@@ -3,13 +3,13 @@
  *
  * The old task registry was per-process, in-memory, 5-minute TTL and prose-only.
  * That let a long-lived session spawn the same task in batch 11 and again in
- * batch 12, let two parallel pi sessions edit the same TST manifest, and let
+ * batch 12, let two parallel pi sessions edit the same EX manifest, and let
  * queued tasks collide with running ones.
  *
  * This module is the shared, workspace-scoped source of truth:
  *   - keyed by the repository/workspace root (not by pi PID), so separate pi
  *     sessions and nested sub-agents see the same tasks and file reservations;
- *   - persists tasks with structured targets (TST-XXX, file paths) and state
+ *   - persists tasks with structured targets (EX-XXX, file paths) and state
  *     (queued / running / done / error / killed);
  *   - persists file reservations with a lease and owner PID (cross-batch);
  *   - records claims (key -> value) and file writes so contradictions and
@@ -287,13 +287,13 @@ function withRegistryLock<T>(cwd: string, fn: (state: WorkspaceState) => T): T {
 
 // ── Pure structured target extraction ───────────────────────
 
-/** Canonical TST ids: TST-069-math-math-500 -> TST-069. */
+/** Canonical EX ids: EX-069-math-math-500 -> EX-069. */
 export function extractTargetIds(task: string): string[] {
   const ids = new Set<string>();
-  const re = /\bTST[-_ ]?(\d{1,4})\b/gi;
+  const re = /\b([A-Z]{2,8})[-_](\d{1,4})\b/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(String(task ?? ""))) !== null) {
-    ids.add(`TST-${String(Number(m[1])).padStart(3, "0")}`);
+    ids.add(`${m[1].toUpperCase()}-${String(Number(m[2])).padStart(3, "0")}`);
   }
   return [...ids].sort();
 }
@@ -355,7 +355,7 @@ export function extractRepoPathFromTask(task: string): string | undefined {
 
 /**
  * Task-derived write paths: only paths that actually look like task output
- * (tests/... or TST globs), never repo roots, read-only scripts/build.py or
+ * (tests/... or EX globs), never repo roots, read-only scripts/build.py or
  * mention-only docs. Used when the coordinator omitted the `writes` field.
  */
 export function inferTaskWritePaths(task: string, cwd?: string): string[] {
@@ -367,8 +367,8 @@ export function inferTaskWritePaths(task: string, cwd?: string): string[] {
     if (isExistingDirectory(p, cwd)) return false;
     if (/\/scripts\/|\/node_modules\//.test(abs)) return false;
     if (/(?:^|\/)(?:README\.md|package\.json|package-lock\.json)$/i.test(abs)) return false;
-    // Keep TST-target outputs (relative or absolute inside tests/TST-*).
-    return /(?:^|\/)tests\/TST-/i.test(p) || /^tests\//i.test(p);
+    // Keep EX-target outputs (relative or absolute inside tests/EX-*).
+    return /(?:^|\/)tests\//i.test(p) || /^tests\//i.test(p);
   });
 }
 
@@ -545,8 +545,8 @@ export function taskKey(task: string, targetIds?: string[], writes?: string[]): 
 }
 
 /**
- * Structured duplicate decision. Same TST target => duplicate; disjoint TST
- * targets => never duplicate (so "TST-001 template" vs "TST-002 template" do
+ * Structured duplicate decision. Same EX target => duplicate; disjoint EX
+ * targets => never duplicate (so "EX-001 template" vs "EX-002 template" do
  * not collapse); otherwise compare explicit paths or text similarity.
  */
 export function tasksAreStructuredDuplicates(a: Pick<WorkspaceTask, "task" | "targetIds" | "writes">, b: Pick<WorkspaceTask, "task" | "targetIds" | "writes">): { duplicate: boolean; reason?: string; similarity?: number } {

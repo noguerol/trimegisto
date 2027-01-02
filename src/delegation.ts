@@ -125,7 +125,7 @@ export interface DecomposabilityAnalysis {
  *   >= 3 clause breaks   +1
  *   length > 240 chars   +1
  *
- * Threshold 3. "fix the typo" scores 0; "arregla src/a.ts y añade tests"
+ * Threshold 3. "fix the typo" scores 0; "edit src/a.ts and add tests"
  * scores 1+1+1 = 3 and is treated as decomposable.
  */
 export function analyzeDecomposability(prompt: string): DecomposabilityAnalysis {

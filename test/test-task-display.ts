@@ -22,7 +22,7 @@ const PREAMBLE = "Upstream results from this Trimegisto batch (you depend on the
 console.log("displayTaskOf: the original task wins over the launched text:");
 {
   check("displayTask is preferred",
-    displayTaskOf({ task: `${PREAMBLE}implementa login`, displayTask: "implementa login" }) === "implementa login");
+    displayTaskOf({ task: `${PREAMBLE}edita la portada`, displayTask: "edita la portada" }) === "edita la portada");
   check("falls back to task when displayTask is absent",
     displayTaskOf({ task: "solo task" }) === "solo task");
   check("falls back to task when displayTask is empty",

@@ -12,7 +12,7 @@ Victor Gao, Vida Khosrowshahi, Ali Khosrowshahi, Xihao Sun, Juhyun Lee, Simon (S
 1. El paper **valida empíricamente la tesis de Trimegisto**, pero con un matiz que señala una carencia concreta: el andamiaje que gana es **un manager que itera** sobre un **ledger persistente en disco** (plan.md, tasks.json, notes.md, solution.py), no un orquestador que reparte un DAG fijo y reconcilia una vez.
 2. Trimegisto hoy es un **orquestador de lotes (batches) estático y determinista**: un plan-graph calculado una sola vez, olas topológicas, una reconciliación. La parte que el paper mide como ganancia principal — *el manager re-cura la lista de tareas tras cada ronda y decide el siguiente paso* — **no existe** en Trimegisto.
 3. La buena noticia: Trimegisto ya tiene **casi todas las piezas primitivas** (workspace por instancia, notas compartidas, read-registry, locks, dedup por similitud, gate de lanes, scheduler de olas, reconciliación determinista, control por agente). Importar el ledger y un modo "loop" es **más integración que invención**.
-4. La ganancia del paper es **mayor justo en el régimen de Trimegisto**: modelos locales pequeños/medianos con gestión de contexto débil (Example-27B +23.4 puntos es el resultado estrella). Y el coste marginal de tokens con modelos locales (electricidad) hace que el "triple del bill" del paper importe mucho menos.
+4. La ganancia del paper es **mayor justo en el régimen de Trimegisto**: modelos locales pequeños/medianos con gestión de contexto débil (<local-model> +23.4 puntos es el resultado estrella). Y el coste marginal de tokens con modelos locales (electricidad) hace que el "triple del bill" del paper importe mucho menos.
 5. El punto filosófico: Trimegisto es *control freak, determinista, nada oculto*. El manager del paper es un bucle libre y no determinista que **regresa** en casos como Qwen3.6-35B (−9). La síntesis correcta no es copiar el manager libre, sino añadirlo como **proponente acotado** validado por el gate determinista existente.
 
 ---
@@ -27,7 +27,7 @@ Compara, **con el mismo modelo, mismo benchmark y misma temperatura de solver**,
 
 Es *zero-shot*: sin entrenamiento y sin ajuste por benchmark. Esto es clave para Trimegisto: no hay pesos nuevos, es pura orquestación en tiempo de inferencia.
 
-Benchmark: LiveCodeBench release_v6, 100 problemas hard más recientes. Nueve modelos (Qwen3.5-9B, Qwen3.6-35B-A3B, Example-27B, Minimax-M3, Kimi-K3, Opus-5, GPT-5.6-Terra, GPT-5.6-Luna, Claude Fable 5).
+Benchmark: LiveCodeBench release_v6, 100 problemas hard más recientes. Nueve modelos (Qwen3.5-9B, Qwen3.6-35B-A3B, <local-model>, Minimax-M3, Kimi-K3, Opus-5, GPT-5.6-Terra, GPT-5.6-Luna, Claude Fable 5).
 
 ### 1.2 La arquitectura real (scaffold v2, §3.1) — el corazón
 
@@ -62,7 +62,7 @@ Benchmark: LiveCodeBench release_v6, 100 problemas hard más recientes. Nueve mo
 | Claude Fable 5 | 87.4 ± 1.1 | — (single-only) | — |
 | GPT-5.6-Terra | 77.0 ± 1.0 | 85.0 ± 1.0 | **+8.0** |
 | GPT-5.6-Luna | 67.2 ± 4.3 | 77.8 ± 2.0 | **+10.6 ± 5.1** |
-| Example-27B | 63.0 ± 4.1 | 86.4 ± 2.7 | **+23.4 ± 6.6** |
+| <local-model> | 63.0 ± 4.1 | 86.4 ± 2.7 | **+23.4 ± 6.6** |
 
 El manager también **reduce la varianza** (Luna 4.3→2.0 SD; Qwen 4.1→2.7 SD).
 
@@ -74,7 +74,7 @@ El manager también **reduce la varianza** (Luna 4.3→2.0 SD; Qwen 4.1→2.7 SD
 - **Qwen3.6-35B: 25→43 ON, pero 35→26 (−9) OFF a 128k y −1.2 n.s. a 16k → la regresión del paper.**
 
 **Coste (Tabla 3):** el manager **~triplica la factura**:
-- Example-27B: $20.44 → $51.75 (+153%)
+- <local-model>: $20.44 → $51.75 (+153%)
 - GPT-5.6-Luna: $0.41 → $1.50 (+266%)
 - GPT-5.6-Terra: $3.41 → $11.71 (+244%)
 - Fable 5 single: $61.11
@@ -83,7 +83,7 @@ Pero **es más barato que subir de modelo**: Terra+manager (85.0, $11.71) ≈ Fa
 
 ### 1.4 Mecanismos (por qué gana) — §4
 
-1. **Gestión de contexto / memoria externa.** El estado vive en disco (plan/tasks/notes), no en un transcript creciente. Cada worker ve una vista compacta y curada. Esto reduce longitud por llamada, evita truncamiento y evita el colapso de razonamiento: Example-27B single repitió una línea 7.743 veces y gastó 250k tokens sin emitir código; el manager lo evita porque cada llamada corta "llega al disco".
+1. **Gestión de contexto / memoria externa.** El estado vive en disco (plan/tasks/notes), no en un transcript creciente. Cada worker ve una vista compacta y curada. Esto reduce longitud por llamada, evita truncamiento y evita el colapso de razonamiento: <local-model> single repitió una línea 7.743 veces y gastó 250k tokens sin emitir código; el manager lo evita porque cada llamada corta "llega al disco".
 2. **Decomposición.** Separar objetivos acoplados en sub-DPs independientes (ejemplo Minimax-M3, LCB 3701).
 3. **Plan en disco para modelos sin thinking.** Con reasoning OFF, el brainstorm-then-plan sobre disco sustituye la planificación interna ausente (Kimi +42, Minimax +12).
 4. **Restar, no sumar.** En Terra/LCB 3688 el manager produjo una solución **2.5× más pequeña** y correcta donde el single había sobre-ingenierizado.
@@ -197,7 +197,7 @@ Un modo opt-in `mode: "loop"` en el que, tras asentarse cada ola, Trimegisto **n
 
 **Lo que el paper demuestra y a Trimegisto le conviene:**
 - Que la orquestación **zero-shot, sin entrenamiento**, produce mejoras grandes y estadísticamente sólidas. Eso legitima la existencia de Trimegisto.
-- Que la ganancia es **mayor en modelos locales con gestión de contexto débil** — el régimen exacto de los tiers locales de Trimegisto (el mismo Example-27B que aparece en los ejemplos de tiers de llama-infra es el modelo con Δ +23.4).
+- Que la ganancia es **mayor en modelos locales con gestión de contexto débil** — el régimen exacto de los tiers locales de Trimegisto (el mismo <local-model> que aparece en los ejemplos de tiers de <local-infra> es el modelo con Δ +23.4).
 - Que el coste marginal del andamiaje **se paga solo** cuando el token es barato: con modelos locales (electricidad) el "+triple del bill" del paper es casi irrelevante; con tiers cloud sí es real y hay que medirlo.
 - Que **verificar en vez de confiar** y **tener intentos frescos** son los dos remedios que el propio paper propone a sus propios fallos — y ambos son importables a bajo coste.
 

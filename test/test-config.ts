@@ -389,12 +389,12 @@ console.log("Test 16 (sanitizeLoopSupervisorConfig drops legacy loop keys):");
 
 console.log("Test 17 (formatModelLabel for the dashboard):");
 {
-  check("deepseek slug -> Deepseek v4 Flash", formatModelLabel("deepseek/deepseek-v4-flash") === "Deepseek v4 Flash", formatModelLabel("deepseek/deepseek-v4-flash"));
-  check("kimi slug -> Kimi K3", formatModelLabel("moonshot/kimi-k3") === "Kimi K3", formatModelLabel("moonshot/kimi-k3"));
-  check("nested provider -> last segment", formatModelLabel("openrouter/anthropic/claude-opus-4") === "Claude Opus 4", formatModelLabel("openrouter/anthropic/claude-opus-4"));
+  check("provider slug -> Model v4", formatModelLabel("provider/model-v4") === "Model v4", formatModelLabel("provider/model-v4"));
+  check("kimi slug -> Kimi K3", formatModelLabel("provider/kimi-k3") === "Kimi K3", formatModelLabel("provider/kimi-k3"));
+  check("nested provider -> last segment", formatModelLabel("vendor/anthropic/model-4") === "Model 4", formatModelLabel("vendor/anthropic/model-4"));
   check("decimal version kept", formatModelLabel("google/gemini-2.5-pro") === "Gemini 2.5 Pro", formatModelLabel("google/gemini-2.5-pro"));
-  check("generation marker uppercased (r1)", formatModelLabel("deepseek/deepseek-r1") === "Deepseek R1", formatModelLabel("deepseek/deepseek-r1"));
-  check("mixed/upper tokens preserved", formatModelLabel("/srv/models/Example-27B-ROCmFP4-FAST.gguf") === "Example 27B ROCmFP4 FAST", formatModelLabel("/srv/models/Example-27B-ROCmFP4-FAST.gguf"));
+  check("generation marker uppercased (r1)", formatModelLabel("provider/model-r1") === "Model R1", formatModelLabel("provider/model-r1"));
+  check("mixed/upper tokens preserved", formatModelLabel("/models/example-27b-fast.gguf") === "Example 27b Fast", formatModelLabel("/models/example-27b-fast.gguf"));
   check("(pi default) -> pi default", formatModelLabel("(pi default)") === "pi default");
   check("empty/undefined -> empty", formatModelLabel("") === "" && formatModelLabel(undefined) === "" && formatModelLabel("   ") === "");
   check("no crash on punctuation only", formatModelLabel("///") === "" && formatModelLabel("---") === "", formatModelLabel("---"));
@@ -420,19 +420,19 @@ console.log("Test 18 (full dashboard shows the agent model):");
     }
   };
 
-  const withModel = renderDashboard(makeAgent({ model: "deepseek/deepseek-v4-flash", requestedModel: "deepseek/deepseek-v4-flash" }));
-  check("agent line shows the humanized model", withModel.includes("Deepseek v4 Flash"), withModel.split("\n").find(l => l.includes("t2a")));
-  const reqOnly = renderDashboard(makeAgent({ requestedModel: "moonshot/kimi-k3" }));
+  const withModel = renderDashboard(makeAgent({ model: "provider/model-v4", requestedModel: "provider/model-v4" }));
+  check("agent line shows the humanized model", withModel.includes("Model v4"), withModel.split("\n").find(l => l.includes("t2a")));
+  const reqOnly = renderDashboard(makeAgent({ requestedModel: "provider/kimi-k3" }));
   check("falls back to requestedModel before first response", reqOnly.includes("Kimi K3"), reqOnly.split("\n").find(l => l.includes("t2a")));
   const noModel = renderDashboard(makeAgent({}));
   check("no model renders without crashing and without label", noModel.includes("t2a") && !/undefined/.test(noModel), noModel.split("\n").find(l => l.includes("t2a")));
   const longModel = renderDashboard(makeAgent({ model: "someprovider/this-is-a-very-long-model-name-that-should-be-capped-for-the-dashboard" }));
   const longLine = longModel.split("\n").find(l => l.includes("t2a")) || "";
   check("long model label is capped with an ellipsis", longLine.includes("…") && !longLine.includes("should-be-capped"), longLine);
-  const gguf = renderDashboard(makeAgent({ model: "/srv/models/Example-27B-ROCmFP4-FAST.gguf" }));
+  const gguf = renderDashboard(makeAgent({ model: "/models/example-27b-fast.gguf" }));
   const ggufLine = gguf.split("\n").find(l => l.includes("t2a")) || "";
-  check("gguf weight path is humanized and compact", ggufLine.includes("Example 27B ROCmFP4 FAST") && !ggufLine.includes(".gguf") && !ggufLine.includes("/data/"), ggufLine);
-  const doneAgent = renderDashboard(makeAgent({ status: "done", finishedAt: Date.now(), model: "moonshot/kimi-k3" }));
+  check("gguf weight path is humanized and compact", ggufLine.includes("Example 27b Fast") && !ggufLine.includes(".gguf") && !ggufLine.includes("/data/"), ggufLine);
+  const doneAgent = renderDashboard(makeAgent({ status: "done", finishedAt: Date.now(), model: "provider/kimi-k3" }));
   check("done agents also show the model", doneAgent.includes("Kimi K3"), doneAgent.split("\n").find(l => l.includes("t2a")));
 }
 

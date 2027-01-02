@@ -2711,9 +2711,9 @@ let contextPruneImport: Promise<typeof import("./context-prune.ts")> | null = nu
       } else if (toolName === "bash" || toolName === "powershell") {
         const cmd = String(input.command ?? "");
         files.push(...extractBashWritePaths(cmd, cwd));
-        // Project generators (scripts/build.py --test TST-XXX) rewrite files
+        // Project generators (scripts/build.py --test EX-XXX) rewrite files
         // inside that test directory even without a shell redirect.
-        const bm = cmd.match(/\bbuild\.py\b[^\n]*--test\s+(TST-\d+)/i);
+        const bm = cmd.match(/\bbuild\.py\b[^\n]*--test\s+(EX-\d+)/i);
         if (bm) {
           for (const root of workspaceRootsForCommand(cmd, cwd)) {
             files.push(path.join(root, "tests", `${bm[1]}-*/`));

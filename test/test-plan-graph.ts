@@ -132,18 +132,18 @@ console.log("(d) duplicates:");
   ]);
   check("heavy paraphrase is not merged (lexical metric limit)", paraphrase.counts.duplicates === 0, paraphrase.counts);
 
-  // Structured targets: identical template, different TST id -> NEVER merged.
+  // Structured targets: identical template, different EX id -> NEVER merged.
   const distinct = planBatch([
-    { task: "Upgrade tests/TST-024-*/test.yaml (repo /x) from generic template to real editorial manifest", tier: "t1" },
-    { task: "Upgrade tests/TST-025-*/test.yaml (repo /x) from generic template to real editorial manifest", tier: "t1" },
-    { task: "Upgrade tests/TST-026-*/test.yaml (repo /x) from generic template to real editorial manifest", tier: "t1" },
+    { task: "Upgrade tests/EX-024-*/test.yaml (repo /x) from generic template to real editorial manifest", tier: "t1" },
+    { task: "Upgrade tests/EX-025-*/test.yaml (repo /x) from generic template to real editorial manifest", tier: "t1" },
+    { task: "Upgrade tests/EX-026-*/test.yaml (repo /x) from generic template to real editorial manifest", tier: "t1" },
   ]);
-  check("distinct TST targets are not merged despite template prose", distinct.counts.duplicates === 0 && distinct.launch.length === 3, distinct.counts);
+  check("distinct EX targets are not merged despite template prose", distinct.counts.duplicates === 0 && distinct.launch.length === 3, distinct.counts);
   const same = planBatch([
-    { task: "Upgrade tests/TST-024-*/test.yaml from template", tier: "t1" },
-    { task: "Rewrite TST-024-web-bench manifest completely", tier: "t1" },
+    { task: "Upgrade tests/EX-024-*/test.yaml from template", tier: "t1" },
+    { task: "Rewrite EX-024-web-bench manifest completely", tier: "t1" },
   ]);
-  check("same TST target still merges", same.counts.duplicates === 1, same.counts);
+  check("same EX target still merges", same.counts.duplicates === 1, same.counts);
 }
 
 // ── (e) same-file writers serialised ────────────────────────

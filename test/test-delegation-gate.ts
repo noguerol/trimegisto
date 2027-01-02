@@ -84,7 +84,7 @@ async function boot(withWorkerEnv: boolean) {
 // ── Worker exemption first (env must be set when the factory reads it) ──
 {
   const w = await boot(true);
-  await w.fire("before_agent_start", { prompt: "implementa autenticaci\u00f3n con login/logout y tests", systemPrompt: "" }, w.ctx);
+  await w.fire("before_agent_start", { prompt: "create a settings page and wire the toggle", systemPrompt: "" }, w.ctx);
   const r = await w.fire("tool_call", { toolName: "edit", input: {}, toolCallId: "w1" }, w.ctx);
   check("worker (TRIMEGISTO_AGENT_ID set) is never gated", !r?.block, r);
   delete process.env.TRIMEGISTO_AGENT_ID;
@@ -95,7 +95,7 @@ const { ctx, fire } = await boot(false);
 
 console.log("turn A: gate blocks, refused batch does NOT clear, successful batch does:");
 {
-  await fire("before_agent_start", { prompt: "implementa autenticaci\u00f3n con login/logout y tests", systemPrompt: "" }, ctx);
+  await fire("before_agent_start", { prompt: "create a settings page and wire the toggle", systemPrompt: "" }, ctx);
 
   let r = await fire("tool_call", { toolName: "read", input: {}, toolCallId: "a1" }, ctx);
   check("read is allowed while gated", !r?.block, r);
@@ -125,7 +125,7 @@ console.log("turn A: gate blocks, refused batch does NOT clear, successful batch
 
 console.log("turn A2: success-shaped no-ops (queued / dedup drop-all) do NOT clear either:");
 {
-  await fire("before_agent_start", { prompt: "añade paginación a la API y documenta los endpoints", systemPrompt: "" }, ctx);
+  await fire("before_agent_start", { prompt: "add sorting to the report table and document the options", systemPrompt: "" }, ctx);
   let r = await fire("tool_call", { toolName: "edit", input: {}, toolCallId: "q1" }, ctx);
   check("edit is blocked before any batch", r?.block === true, r);
   // The dedup drop-all / "queued, waiting for capacity" paths return
@@ -137,7 +137,7 @@ console.log("turn A2: success-shaped no-ops (queued / dedup drop-all) do NOT cle
 
 console.log("turn B: fail-open after MAX_GATE_BLOCKS mutating refusals:");
 {
-  await fire("before_agent_start", { prompt: "migra la base de datos y actualiza los endpoints", systemPrompt: "" }, ctx);
+  await fire("before_agent_start", { prompt: "rename the config keys and update the call sites", systemPrompt: "" }, ctx);
   let r = await fire("tool_call", { toolName: "bash", input: { command: "echo x > f" }, toolCallId: "b1" }, ctx);
   check("mutating bash is blocked", r?.block === true, r);
   r = await fire("tool_call", { toolName: "edit", input: {}, toolCallId: "b2" }, ctx);
@@ -152,14 +152,14 @@ console.log("atomic prompts are never gated:");
   let r = await fire("tool_call", { toolName: "edit", input: {}, toolCallId: "c1" }, ctx);
   check("pure question: edit allowed", !r?.block, r);
 
-  await fire("before_agent_start", { prompt: "fix the typo in src/a.ts", systemPrompt: "" }, ctx);
+  await fire("before_agent_start", { prompt: "adjust a comment in src/a.ts", systemPrompt: "" }, ctx);
   r = await fire("tool_call", { toolName: "edit", input: {}, toolCallId: "c2" }, ctx);
   check("one small change in one file: edit allowed", !r?.block, r);
 }
 
 console.log("settle nudge fires at most once:");
 {
-  await fire("before_agent_start", { prompt: "refactoriza el m\u00f3dulo de auth y a\u00f1ade tests de integraci\u00f3n", systemPrompt: "" }, ctx);
+  await fire("before_agent_start", { prompt: "reorganiza el m\u00f3dulo de informes y a\u00f1ade pruebas unitarias", systemPrompt: "" }, ctx);
   const first = await fire("agent_before_settle", {}, ctx);
   check("first settle nudges to launch", first?.continue === true && Array.isArray(first?.entries) && first.entries.length === 1, first);
   const second = await fire("agent_before_settle", {}, ctx);

@@ -533,9 +533,9 @@ export function formatTierLabel(tier: string): string {
 /**
  * Human-readable label for a model id, used by the dashboard agent list.
  *
- *   "deepseek/deepseek-v4-flash"   -> "Deepseek v4 Flash"
- *   "moonshot/kimi-k3"            -> "Kimi K3"
- *   "openrouter/anthropic/claude-opus-4" -> "Claude Opus 4"
+ *   "provider/model-v4"   -> "Model v4"
+ *   "provider/kimi-k3"   -> "Kimi K3"
+ *   "vendor/anthropic/model-4" -> "Model 4"
  *   "(pi default)" / "" / undefined -> "pi default" / ""
  *
  * Takes the last path segment (so provider and local weight paths drop away),
